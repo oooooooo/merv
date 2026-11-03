@@ -4,7 +4,8 @@ Markdown with Mermaid → themed PDF, via
 [`@mermaid-js/mermaid-cli`](https://github.com/mermaid-js/mermaid-cli) and
 [`@vivliostyle/cli`](https://github.com/vivliostyle/vivliostyle-cli).
 
-No [Marp](https://marp.app/)-style `---` slide markers — layout is automatic. For a manual page break, write `<!-- pagebreak -->`.
+No [Marp](https://marp.app/)-style `---` slide markers — layout is automatic.
+For a manual page break, write `<!-- pagebreak -->`.
 
 `merv` = `mer`maid + `v`ivliostyle.
 
@@ -54,7 +55,6 @@ Markup:
 
 Config, named merv.json or .merv.json (first one found wins, unless --config):
   ./
-  <input's directory>/
   $XDG_CONFIG_HOME/merv/
   $HOME/
 
@@ -120,11 +120,14 @@ Options `merv` does not have of its own are reached through a `merv.json` or
 Both keys are optional. Filenames and search order:
 
 1. Current directory
-2. Directory of the input file
-3. `$XDG_CONFIG_HOME/merv/` (fallback: `~/.config/merv/`)
-4. `$HOME`
+2. `$XDG_CONFIG_HOME/merv/` (fallback: `~/.config/merv/`)
+3. `$HOME`
 
 - **First match wins** — later files are ignored, not merged.
+- The input file's directory is not searched, so `merv docs/doc.md` ignores
+  `docs/merv.json`: run `merv` from `docs/`, or pass
+  `--config docs/merv.json`. A config can run code, and `vivliostyle` too
+  reads its own only from the current directory.
 - `--config <file>` uses that file and searches no further; `--no-config`
   uses none. A `--config` file that does not exist is an error, not a reason
   to fall back to the search.
@@ -143,7 +146,9 @@ Both keys are optional. Filenames and search order:
   absolute path.
 
 Treat a `merv.json` from a cloned repository like any other executable
-content: it sets arguments for the browser-driving tools `merv` runs.
+content: it sets arguments for the browser-driving tools `merv` runs, and
+`vivliostyle`'s `--config` imports JavaScript. Running `merv` inside such a
+repository uses its `merv.json`.
 
 ## Input documents
 

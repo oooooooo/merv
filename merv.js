@@ -32,7 +32,6 @@ Markup:
 
 Config, named merv.json or .merv.json (first one found wins, unless --config):
   ./
-  <input's directory>/
   $XDG_CONFIG_HOME/merv/
   $HOME/
 
@@ -261,10 +260,15 @@ const CONFIG_NAMES = ['merv.json', '.merv.json'];
 const CONFIG_KEYS = ['mermaid', 'vivliostyle'];
 
 // The config file a build uses, or null for none. The first file found wins
-// outright: merging four of them would make the arguments a build actually ran
+// outright: merging three of them would make the arguments a build actually ran
 // with impossible to read off any single file. --config names the file instead
 // of searching, and --no-config skips the search.
-export function locateConfig(cwd, srcDir, { file, none = false } = {}) {
+//
+// The input's directory is not searched. A config can run code (vivliostyle's
+// --config imports JavaScript), so one found next to the input would run for
+// "merv ~/Downloads/repo/doc.md" without the user ever entering that directory.
+// vivliostyle reads its own config from the cwd alone for the same exposure.
+export function locateConfig(cwd, { file, none = false } = {}) {
   if (none) return null;
   if (file !== undefined) {
     const abs = path.resolve(cwd, file);
@@ -273,15 +277,15 @@ export function locateConfig(cwd, srcDir, { file, none = false } = {}) {
     return abs;
   }
   const xdg = process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config');
-  const candidates = [cwd, srcDir, path.join(xdg, 'merv'), os.homedir()].flatMap((dir) =>
+  const candidates = [cwd, path.join(xdg, 'merv'), os.homedir()].flatMap((dir) =>
     CONFIG_NAMES.map((name) => path.join(dir, name))
   );
   return candidates.find((candidate) => fs.existsSync(candidate)) ?? null;
 }
 
 // Tokens to hand the child tools, from the config locateConfig picks.
-export function loadConfig(cwd, srcDir, options) {
-  const found = locateConfig(cwd, srcDir, options);
+export function loadConfig(cwd, options) {
+  const found = locateConfig(cwd, options);
   if (!found) return Object.fromEntries(CONFIG_KEYS.map((key) => [key, []]));
 
   // A config that cannot be honoured has to be reported: quietly ignoring it
@@ -640,8 +644,8 @@ function main() {
   let config;
   try {
     const options = { file: args.configFile, none: args.noConfig };
-    if (verbose) console.error(`merv: config: ${locateConfig(process.cwd(), srcDir, options) ?? 'none'}`);
-    config = loadConfig(process.cwd(), srcDir, options);
+    if (verbose) console.error(`merv: config: ${locateConfig(process.cwd(), options) ?? 'none'}`);
+    config = loadConfig(process.cwd(), options);
   } catch (err) {
     console.error(err.message);
     process.exit(1);

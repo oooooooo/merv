@@ -19,7 +19,7 @@ for (const rel of Object.values(dirs)) fs.mkdirSync(path.join(tmp, rel), { recur
 const at = (key, name = 'merv.json') => path.join(tmp, dirs[key], name);
 const write = (key, contents, name) =>
   fs.writeFileSync(at(key, name), typeof contents === 'string' ? contents : JSON.stringify(contents));
-const load = () => loadConfig(path.join(tmp, dirs.cwd), path.join(tmp, dirs.src));
+const load = () => loadConfig(path.join(tmp, dirs.cwd));
 
 const env = { ...process.env };
 process.env.XDG_CONFIG_HOME = path.join(tmp, 'xdg');
@@ -40,14 +40,8 @@ try {
   assert.deepEqual(load().mermaid, ['home'], 'the plain name should win within a directory');
   write('xdg', { mermaid: ['xdg'] });
   assert.deepEqual(load().mermaid, ['xdg'], 'XDG_CONFIG_HOME should shadow $HOME');
-  write('src', { mermaid: ['src'] }, '.merv.json');
-  assert.deepEqual(
-    load().mermaid,
-    ['src'],
-    "a dotfile in the markdown's directory should shadow XDG_CONFIG_HOME"
-  );
   write('cwd', { mermaid: ['cwd'] });
-  assert.deepEqual(load().mermaid, ['cwd'], "the cwd should shadow the markdown's directory");
+  assert.deepEqual(load().mermaid, ['cwd'], 'the cwd should shadow XDG_CONFIG_HOME');
 
   // Shadowing is total: a key the winner omits is not filled in from below.
   assert.deepEqual(load().vivliostyle, [], 'the losing files should not be merged in');
@@ -55,23 +49,42 @@ try {
   write('cwd', { mermaid: ['-t', 'dark'], vivliostyle: ['--press-ready'] });
   assert.deepEqual(load(), { mermaid: ['-t', 'dark'], vivliostyle: ['--press-ready'] });
 
+  // The input's directory is not searched: a config there would run for
+  // "merv ~/Downloads/repo/doc.md" without the user entering that directory.
+  // locateConfig is not told the input, so only a real run can show it is not
+  // consulted; a missing input makes mmdc stop before any browser starts.
+  const away = path.join(tmp, 'away');
+  for (const dir of ['src', 'cwd', 'home']) fs.mkdirSync(path.join(away, dir), { recursive: true });
+  fs.writeFileSync(path.join(away, 'src', 'merv.json'), JSON.stringify({ mermaid: ['-t', 'dark'] }));
+  const besideInput = spawnSync(process.execPath, [merv, '--verbose', path.join(away, 'src', 'doc.md')], {
+    cwd: path.join(away, 'cwd'),
+    encoding: 'utf8',
+    env: {
+      ...env,
+      HOME: path.join(away, 'home'),
+      XDG_CONFIG_HOME: path.join(away, 'home', '.config'),
+      XDG_CACHE_HOME: path.join(away, 'cache'),
+    },
+  });
+  assert.match(besideInput.stderr, /^merv: config: none$/m, "a config beside the input should not be read");
+
   // --config replaces the search outright, and --no-config skips it.
   const chosen = path.join(tmp, 'chosen.json');
   fs.writeFileSync(chosen, JSON.stringify({ mermaid: ['chosen'] }));
   assert.deepEqual(
-    loadConfig(path.join(tmp, dirs.cwd), path.join(tmp, dirs.src), { file: chosen }).mermaid,
+    loadConfig(path.join(tmp, dirs.cwd), { file: chosen }).mermaid,
     ['chosen'],
     '--config should win over every searched location'
   );
-  assert.equal(locateConfig(path.join(tmp, dirs.cwd), path.join(tmp, dirs.src), { none: true }), null);
-  assert.deepEqual(loadConfig(path.join(tmp, dirs.cwd), path.join(tmp, dirs.src), { none: true }), {
+  assert.equal(locateConfig(path.join(tmp, dirs.cwd), { none: true }), null);
+  assert.deepEqual(loadConfig(path.join(tmp, dirs.cwd), { none: true }), {
     mermaid: [],
     vivliostyle: [],
   });
   // A named file that is not there must not fall back to the search, which
   // would build with a config the user did not ask for.
   assert.throws(
-    () => loadConfig(path.join(tmp, dirs.cwd), path.join(tmp, dirs.src), { file: 'nope.json' }),
+    () => loadConfig(path.join(tmp, dirs.cwd), { file: 'nope.json' }),
     /config file not found/
   );
 
