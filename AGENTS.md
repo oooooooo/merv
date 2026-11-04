@@ -107,10 +107,14 @@ undoing any of them.
   maintainer's machine, `prepublishOnly` does not run, hence the explicit
   `npm test`.
 - **`npm run install:bin` installs the committed `HEAD` into `~/bin`** the
-  same way: from a fresh clone, packed by npm 11, from the tarball. Installing
-  the directory itself would only symlink the working copy. The script must not
-  be named `install`, a lifecycle script that would run whenever anyone
-  installs the package, and recursively on `npm install` here.
+  same way: from a fresh clone, packed by npm 11. It unpacks the tarball and
+  runs `npm ci` there (`scripts/install-bin.sh`) rather than
+  `npm install -g ./merv.tgz`: npm reads no shrinkwrap from a local tarball or
+  directory, so that resolved the tree afresh, installing the `trim` 0.0.1 the
+  overrides keep out, and failing when a fresh pick was newer than the
+  machine's `min-release-age`. A registry install does honour the shrinkwrap.
+  The script must not be named `install`, a lifecycle script that would run
+  whenever anyone installs the package, and recursively on `npm install` here.
 - **`bin` is `merv.js`, not `./merv.js`.** npm strips a `./` target while
   publishing, which would ship a package with no command.
 
