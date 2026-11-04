@@ -638,6 +638,142 @@ function parseVivliostyle(args) {
   return { opts: program.opts(), outputs };
 }
 
+// mmdc's options, as `mmdc --help` lists them; the deps test holds the two to
+// each other. Only -i, -o and -a are read off them, but finding those takes
+// knowing which options swallow the token after them.
+export const MMDC_OPTIONS = [
+  '-V, --version',
+  '-t, --theme <value>',
+  '--size <value>',
+  '-i, --input <value>',
+  '-o, --output <value>',
+  '-a, --artefacts <value>',
+  '-j, --jobs <value>',
+  '-e, --outputFormat <value>',
+  '-b, --backgroundColor <value>',
+  '-c, --configFile <value>',
+  '-C, --cssFile <value>',
+  '-I, --svgId <value>',
+  '-s, --scale <value>',
+  '--no-font-embed',
+  '--pdf-paper-format <value>',
+  '-q, --quiet',
+  '-p, --puppeteerConfigFile <value>',
+  '--iconPacks <value...>',
+  '--iconPacksNamesAndUrls <value...>',
+];
+
+// The input, output and artefacts a config's mermaid tokens name, read by the
+// commander mmdc itself loads, so that every spelling it accepts is found.
+export function mermaidPaths(tokens) {
+  const { Command } = createRequire(resolveBin('@mermaid-js/mermaid-cli', 'mmdc'))('commander');
+  const program = new Command().exitOverride().configureOutput({ writeOut() {}, writeErr() {} });
+  for (const spec of MMDC_OPTIONS) program.option(spec);
+  try {
+    program.parse(tokens, { from: 'user' });
+  } catch (err) {
+    throw new Error(`could not read the mermaid arguments in the config: ${err.message}`);
+  }
+  const { input, output, artefacts, outputFormat } = program.opts();
+  return { input, output, artefacts, outputFormat };
+}
+
+// Refuse a config's mmdc -o or -a that the second mmdc run cannot honour
+// safely. A "--" would turn the -i, -o and -a merv repeats after the config
+// into stray arguments. And the export must not land on the input or on
+// merv's PDF, which would be overwritten before the build is known to succeed.
+// mmdc stops on an -o whose directory does not exist with a bare message;
+// merv says what to do instead, before anything runs.
+export function checkMermaidExport(mermaid, tokens, { input, pdf }) {
+  const { output, artefacts } = mermaid;
+  if (output === undefined && artefacts === undefined) return;
+  if (tokens.includes('--')) throw new Error('a "--" in the config\'s "mermaid" cannot be combined with -o or -a');
+  if (output === '') throw new Error('the config\'s mermaid -o is empty');
+  const target = mermaidExportTarget(mermaid, input);
+  if (target.markdown && (target.out === input || target.out === pdf)) {
+    throw new Error(`the config's mermaid -o ${target.out} would overwrite the input or the PDF`);
+  }
+  if (path.dirname(pdf) === target.dir && diagramPattern(target.name, target.ext).test(path.basename(pdf))) {
+    throw new Error(`a diagram the config's mermaid -o or -a exports would overwrite ${pdf}`);
+  }
+  // mmdc creates -a, parents included, before it looks for -o's directory.
+  const parent = path.dirname(target.out);
+  const created = artefacts && isInside(parent, path.resolve(artefacts));
+  if (output && output !== '-' && !created && !fs.existsSync(parent)) {
+    throw new Error(`the config's mermaid -o needs ${parent}: create it, or change the -o`);
+  }
+}
+
+// Where mmdc puts an export, by its own rules (src/index.js): without -o it
+// writes "<input>.<-e or svg>"; diagram n is the -o with "-n" put before its
+// extension, which for a Markdown -o then becomes the -e format, or svg; and
+// it goes in -a when -a is not empty. Only a Markdown -o is itself written.
+export function mermaidExportTarget({ output, artefacts, outputFormat }, input) {
+  const format = outputFormat || 'svg';
+  const written = output || `${input}.${format}`;
+  const [, stem, ext] = written.match(/^([\s\S]*?)(\.(?:md|markdown|png|svg|pdf))?$/);
+  const markdown = ext === '.md' || ext === '.markdown';
+  const out = path.resolve(written);
+  return {
+    out,
+    dir: artefacts ? path.resolve(artefacts) : path.dirname(out),
+    // path.basename, as mmdc uses, except that a stem ending in a separator
+    // ("dir/" from "dir/.pdf") names "dir/-1.pdf": an empty name.
+    name: stem.endsWith('/') || stem.endsWith(path.sep) ? '' : path.basename(stem),
+    ext: markdown ? `.${format}` : ext,
+    markdown,
+  };
+}
+
+// The diagrams mmdc names after an export, in the given extension or, when
+// none is given, in any format mmdc writes.
+function diagramPattern(name, ext) {
+  const escape = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`^${escape(name)}-(\\d+)${ext ? escape(ext) : '\\.(?:svg|png|pdf)'}$`);
+}
+
+// Advice for an export that goes ahead but may not be what the user meant,
+// worded as what to do about it. configPath is the config found by searching,
+// or null for one given with --config.
+export function mermaidExportNotes(target, { srcDir, configPath }) {
+  const notes = [];
+  if (configPath && path.dirname(configPath) !== process.cwd()) {
+    notes.push(
+      `${configPath} exports diagrams for every document to ${target.dir}, where they may overwrite ` +
+        "each other; move its mermaid -o or -a to the project's merv.json"
+    );
+  }
+  if (target.markdown && path.dirname(target.out) !== srcDir) {
+    notes.push(
+      `${target.out} is not beside the input, so its relative links may not resolve; ` +
+        `set the mermaid -o to a path in ${srcDir}`
+    );
+  }
+  return notes;
+}
+
+// Files named like the export's diagrams, in any format mmdc writes, that the
+// export did not touch: mmdc overwrites what it writes and leaves an earlier
+// export's extras, including those of another format. Untouched means not
+// modified since `since`, less two seconds for file systems that keep coarse
+// times.
+export function staleDiagrams(target, since) {
+  const pattern = diagramPattern(target.name);
+  let names;
+  try {
+    names = fs.readdirSync(target.dir);
+  } catch {
+    return [];
+  }
+  return names
+    .filter((name) => {
+      if (!pattern.test(name)) return false;
+      const stat = fs.statSync(path.join(target.dir, name), { throwIfNoEntry: false });
+      return stat?.isFile() && stat.mtimeMs < since - 2000;
+    })
+    .sort();
+}
+
 // Refuse a config output that would cost the user files. An -o without an
 // extension is a webpub directory, which vivliostyle deletes recursively before
 // writing, so "-o ." would take the whole project with it: vivliostyle guards
@@ -694,9 +830,12 @@ function main() {
   const srcDir = path.dirname(path.resolve(input));
 
   let config;
+  // The config found by searching, as opposed to one named with --config.
+  let configPath = null;
   try {
     const options = { file: args.configFile, none: args.noConfig };
     if (verbose) console.error(`merv: config: ${locateConfig(process.cwd(), options) ?? 'none'}`);
+    if (args.configFile === undefined) configPath = locateConfig(process.cwd(), options);
     config = loadConfig(process.cwd(), options);
   } catch (err) {
     console.error(err.message);
@@ -712,8 +851,11 @@ function main() {
   // other's intermediate markdown and each emit the other's document.
   fs.mkdirSync(cacheRoot, { recursive: true });
   const workdir = fs.mkdtempSync(path.join(cacheRoot, 'work-'));
+  // Set while a mermaid export is on disk but the PDF it goes with is not.
+  let exportAhead = null;
   // runTool exits the process on failure, so clean up from the exit hook.
   process.on('exit', () => {
+    if (exportAhead) console.error(`merv: ${exportAhead}`);
     if (keepWorkDir) console.error(`merv: work directory kept at ${workdir}`);
     else fs.rmSync(workdir, { recursive: true, force: true });
   });
@@ -756,9 +898,15 @@ function main() {
     ...resolvePathArgs([...themeArgs(theme, config.vivliostyle), ...config.vivliostyle], process.cwd(), workdir),
   ];
   // Checked on the very arguments vivliostyle will get, before either tool runs.
+  let mermaid;
   try {
     const extra = vivliostyleOutputs(vivliostyleArgs.slice(1), workdir).filter((o) => o !== builtPdf);
     checkConfigOutputs(extra, { pdf, protect: [process.cwd(), srcDir, path.resolve(input)] });
+    mermaid = mermaidPaths(config.mermaid);
+    if (mermaid.input !== undefined) {
+      throw new Error('the input comes from the command line; drop -i from the config\'s "mermaid"');
+    }
+    checkMermaidExport(mermaid, config.mermaid, { input: path.resolve(input), pdf });
   } catch (err) {
     console.error(`merv: ${err.message}`);
     process.exit(1);
@@ -766,7 +914,7 @@ function main() {
 
   // Config tokens go last so they can override the arguments merv chose for the
   // options where the child tool lets the last occurrence win.
-  runTool('@mermaid-js/mermaid-cli', 'mmdc', [
+  const own = [
     '-i',
     // Absolute, so an input named "-x.md" (reachable after --) is not taken
     // for an option.
@@ -775,8 +923,33 @@ function main() {
     outMd,
     '-a',
     workdir,
-    ...config.mermaid,
-  ]);
+  ];
+  // Except for where mmdc writes: the build needs its own copy in the workdir,
+  // so merv's paths are repeated after a config that sets -o or -a, and a
+  // second run gives the user what those asked for. That run is mmdc's own,
+  // so the files, their names and the links between them come out as mmdc
+  // alone would write them, rather than as merv would imitate it.
+  const exporting = mermaid.output !== undefined || mermaid.artefacts !== undefined;
+  runTool('@mermaid-js/mermaid-cli', 'mmdc', [...own, ...config.mermaid, ...(exporting ? own : [])]);
+  // Printed once the PDF is in place, after vivliostyle's output rather than
+  // lost above it.
+  let exportNotes = [];
+  if (exporting) {
+    const target = mermaidExportTarget(mermaid, path.resolve(input));
+    // Set before the run, which can fail having written part of the export.
+    exportAhead =
+      `the mermaid export in ${target.dir} may be updated, but ${pdf} is not; ` +
+      'fix the error above and run merv again';
+    const since = Date.now();
+    runTool('@mermaid-js/mermaid-cli', 'mmdc', ['-i', path.resolve(input), ...config.mermaid]);
+    exportNotes = mermaidExportNotes(target, { srcDir, configPath });
+    const stale = staleDiagrams(target, since);
+    if (stale.length) {
+      exportNotes.push(
+        `${target.dir} has diagrams this export did not write: ${stale.join(', ')}; delete them if unused`
+      );
+    }
+  }
   // A missing image still builds, as Chrome's broken-image icon, so the exit
   // status alone would never tell the user.
   // Only the input's directory, not the cwd as well: vivliostyle building the
@@ -792,6 +965,8 @@ function main() {
     console.error(err.message);
     process.exit(1);
   }
+  exportAhead = null;
+  for (const note of exportNotes) console.error(`merv: ${note}`);
 
   // Swap the freshly installed themes in so the next run starts from them. The
   // gap where no cache exists is a rename apart, and a run that hits it just

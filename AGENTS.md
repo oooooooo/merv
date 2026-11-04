@@ -45,6 +45,14 @@ undoing any of them.
   other directories, and a document there could load files through them.
 - **Config tokens are appended after merv's own arguments** so they win where
   the child tool lets the last occurrence win.
+- **Except mmdc's `-i`, `-o` and `-a`, which merv repeats after a config that
+  sets `-o` or `-a`, then runs mmdc again with the config as written.** The
+  build needs mmdc's output in the workdir; the second run gives the user what
+  they asked for, named and linked by mmdc itself. Copying the files out and
+  relinking them in merv was considered and dropped: it would have to track
+  mmdc's naming, its image-only mode for `-o x.png`, `-e`, `-o -` and more.
+  `MMDC_OPTIONS` is what finds those options, and `test/deps.test.mjs` holds it
+  to `mmdc --help`.
 - **A document's scripts are allowed, because math needs them.** VFM typesets
   `$...$` by adding a `<script>` that loads MathJax from cdnjs, and
   vivliostyle's `allowScripts=false` stops every document script, MathJax

@@ -144,6 +144,12 @@ or `$XDG_CONFIG_HOME` should name files by absolute path.
 
 ### Outputs
 
+A `-o` or `-a` for `mermaid` is honoured as `mmdc` alone would honour it — the
+Markdown and its diagrams for `-o x.md`, the diagrams alone for `-a` or
+`-o x.png` — by a second run of `mmdc`; the PDF is built from `merv`'s own.
+Refused: a `-i` for `mermaid`, an export that would overwrite the input or the
+PDF, and a `--` alongside `-o` or `-a`.
+
 A `-o` for `vivliostyle` writes an extra output in addition to `merv`'s PDF,
 and is not kept safe if the build fails. `merv` refuses one that is its own
 PDF, or that holds the current directory, the input's directory or the input:

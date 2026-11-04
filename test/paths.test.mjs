@@ -5,7 +5,15 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { resolvePathArgs, themeArgs } from '../merv.js';
+import {
+  checkMermaidExport,
+  mermaidExportNotes,
+  mermaidExportTarget,
+  mermaidPaths,
+  resolvePathArgs,
+  staleDiagrams,
+  themeArgs,
+} from '../merv.js';
 import { pageCount } from './pdf.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -74,6 +82,78 @@ try {
     assert.deepEqual(themeArgs('dflt', tokens), ['-T', 'dflt'], `${tokens.join(' ')} names a title, not a theme`);
   }
 
+  // A config's mmdc -o and -a decide whether merv runs mmdc a second time, so
+  // they are found in every spelling mmdc accepts, and not as another value.
+  for (const tokens of [['-o', 'x.md'], ['--output=x.md'], ['-ox.md'], ['-qo', 'x.md'], ['--iconPacks', 'a', '-o', 'x.md']]) {
+    assert.equal(mermaidPaths(tokens).output, 'x.md', `${tokens.join(' ')} should name an output`);
+  }
+  assert.equal(mermaidPaths(['-a', 'arts']).artefacts, 'arts');
+  assert.equal(mermaidPaths(['-b', '-o', '-t', 'dark']).output, undefined, 'a background of "-o" is not an output');
+  assert.throws(() => mermaidPaths(['-t']), /could not read the mermaid arguments/);
+
+  // The second mmdc run must not overwrite the input or the PDF, through the
+  // -o or through a diagram mmdc names after it, and cannot follow a "--".
+  const doc = path.join(tmp, 'doc.md');
+  const check = (tokens, pdf = path.join(tmp, 'doc.pdf')) =>
+    checkMermaidExport(mermaidPaths(tokens), tokens, { input: doc, pdf });
+  check(['-t', 'dark']);
+  check(['-o', path.join(tmp, 'export.md')]);
+  assert.throws(() => check(['-o', doc]), /would overwrite/, 'an -o onto the input');
+  // With Markdown in, an image -o is only a template: mmdc writes doc-1.pdf
+  // and so on, never doc.pdf itself.
+  check(['-o', path.join(tmp, 'doc.pdf')]);
+  assert.throws(
+    () => check(['-o', path.join(tmp, 'export.md'), '-e', 'pdf'], path.join(tmp, 'export-1.pdf')),
+    /would overwrite/,
+    'a diagram named onto the PDF'
+  );
+  check(['-o', path.join(tmp, 'export.md')], path.join(tmp, 'export-1.pdf'));
+  assert.throws(() => check(['-o', 'x.md', '--']), /"--"/, 'a "--" after an -o');
+  assert.throws(() => check(['-o', '']), /is empty/);
+  assert.throws(() => check(['-o', path.join(tmp, 'r.md')], path.join(tmp, 'r.md')), /would overwrite/, 'a PDF named .md');
+  // A backslash is part of a name on POSIX, as it is to mmdc there.
+  if (path.sep === '/') {
+    assert.throws(() => check(['-o', path.join(tmp, 'a\\b.pdf')], path.join(tmp, 'a\\b-1.pdf')), /would overwrite/);
+  }
+  // mmdc ignores an empty -a, and an -o of ".pdf" names its diagrams "-1.pdf".
+  assert.throws(
+    () => check(['-o', path.join(tmp, 'export.md'), '-a', '', '-e', 'pdf'], path.join(tmp, 'export-1.pdf')),
+    /would overwrite/,
+    'an empty -a leaves the diagrams beside the -o'
+  );
+  assert.throws(() => check(['-o', path.join(tmp, '.pdf')], path.join(tmp, '-1.pdf')), /would overwrite/);
+  // mmdc stops on an -o into a missing directory with a bare message; merv
+  // says what to do first, unless -a, which mmdc creates, makes it.
+  assert.throws(() => check(['-o', path.join(tmp, 'nodir', 'x.md')]), /needs .*nodir: create it/);
+  check(['-o', path.join(tmp, 'made', 'x.md'), '-a', path.join(tmp, 'made', 'arts')]);
+
+  // Where the export lands, and the advice that goes with it, are what the
+  // user sees of it: worded as what to do, and only when it applies.
+  const target = mermaidExportTarget(mermaidPaths(['-o', path.join(tmp, 'keep', 'x.md')]), doc);
+  assert.deepEqual(target, {
+    out: path.join(tmp, 'keep', 'x.md'),
+    dir: path.join(tmp, 'keep'),
+    name: 'x',
+    ext: '.svg',
+    markdown: true,
+  });
+  assert.equal(mermaidExportTarget({}, doc).out, `${doc}.svg`, "mmdc's default -o");
+  assert.equal(mermaidExportTarget({ outputFormat: 'png' }, doc).out, `${doc}.png`, "mmdc's default -o for -e png");
+  assert.equal(mermaidExportTarget({ output: 'x.png', outputFormat: 'svg' }, doc).ext, '.png', "the -o's extension wins");
+  const notes = (configPath, srcDir = tmp) => mermaidExportNotes(target, { srcDir, configPath });
+  assert.match(notes(path.join(os.homedir(), 'merv.json')).join('\n'), /every document.*overwrite each other; move .* project's merv\.json/);
+  assert.deepEqual(notes(path.join(process.cwd(), 'merv.json'), path.join(tmp, 'keep')), [], 'nothing to say');
+  assert.match(notes(null).join('\n'), /not beside the input.*set the mermaid -o to a path in/);
+  // An earlier export's files are told apart by being older than this one,
+  // whatever their number or format; other names and directories are not.
+  fs.mkdirSync(path.join(tmp, 'keep'));
+  fs.mkdirSync(path.join(tmp, 'keep', 'x-4.svg'));
+  const hourAgo = new Date(Date.now() - 3600 * 1000);
+  for (const name of ['x-1.svg', 'x-2.svg', 'x-10.png', 'y-9.svg', 'x.md', 'x-3.txt', 'x-1.png']) {
+    fs.writeFileSync(path.join(tmp, 'keep', name), '');
+    if (name !== 'x-1.png') fs.utimesSync(path.join(tmp, 'keep', name), hourAgo, hourAgo);
+  }
+  assert.deepEqual(staleDiagrams(target, Date.now()), ['x-1.svg', 'x-10.png', 'x-2.svg']);
   assert.equal(resolve(['--style', 'a.css', 'a.css'])[2], 'a.css', '--style takes one value only');
   assert.equal(resolve(['--title', '--style=a.css'])[1], '--style=a.css', 'a title is not a stylesheet');
   const joined = resolve(['-T./a.css'])[0];
