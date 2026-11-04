@@ -38,11 +38,41 @@ undoing any of them.
   out as a fixed-height flex box (theme-slide): a break inside one is never
   taken. Test any page break change against theme-slide, not just the default.
 - **Each run gets its own `mkdtemp` workdir, and the theme cache is staged into
-  it and swapped back by rename.** vivliostyle reinstalls `<cwd>/themes` on
-  every build, so a shared directory makes concurrent runs race. Cleanup hangs
-  off `process.on('exit')` because `runTool` calls `process.exit`.
+  it and swapped back by rename.** vivliostyle installs into `<cwd>/themes`
+  during a build, so a shared directory makes concurrent runs race. Cleanup
+  hangs off `process.on('exit')` because `runTool` calls `process.exit`.
+  Symlinks in the cache are not staged: they are local themes from runs in
+  other directories, and a document there could load files through them.
 - **Config tokens are appended after merv's own arguments** so they win where
   the child tool lets the last occurrence win.
+- **A document's scripts are allowed, because math needs them.** VFM typesets
+  `$...$` by adding a `<script>` that loads MathJax from cdnjs, and
+  vivliostyle's `allowScripts=false` stops every document script, MathJax
+  included, so math comes out as raw TeX with the build still exiting 0.
+  Passing it by default was tried and reverted for that reason. The cost is
+  that a document's own scripts run in a Chrome started with
+  `--disable-web-security`; README says to convert only documents you trust,
+  or to set `allowScripts=false` in `merv.json` for one you do not.
+- **Assets are copied only from under the input's directory, checked on the
+  real path.** A copied file is served to the page and, if an image, embedded
+  in the PDF, so without the check a document could pull in any file the user
+  can read via `../`, an absolute path or a symlink. Not the cwd as well:
+  vivliostyle building the same document itself loads nothing from outside the
+  input's directory, cwd or not, and merv reaches no further than vivliostyle.
+  `file://` references need no handling: Chrome refuses them.
+- **A config's `-T` replaces merv's, by dropping merv's.** `--theme` is
+  variadic, so a second `-T` adds a theme instead of replacing the first.
+- **A `-T` value is a local path only when written as one** (`./`, `../`,
+  absolute, `.css`). Probing every value let a cwd directory named
+  `@vivliostyle/theme-techbook` replace the default theme.
+- **`commitPdf`'s staging file has a random name and is created with `wx`.** A
+  pid-based name let a link planted in a shared output directory be followed.
+- **A document cannot choose its theme, and `test/paths.test.mjs` pins that.**
+  vivliostyle honours a frontmatter `vfm.theme` only for entries listed in a
+  vivliostyle config, not for the single input merv passes. If a vivliostyle
+  update makes that test fail, a document could name a package for vivliostyle
+  to install, overriding `-T`: strip the key in `prepareMarkdown` before
+  bumping.
 - **Local stylesheets are copied into the workdir, not just made absolute.**
   vivliostyle serves the document from a server rooted at its cwd and answers
   404 for anything outside, so an absolute path to a CSS theme builds with the

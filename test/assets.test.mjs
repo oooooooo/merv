@@ -20,9 +20,13 @@ fs.mkdirSync(workdir);
 fs.writeFileSync(path.join(srcDir, 'img.png'), 'png');
 fs.writeFileSync(path.join(srcDir, 'chart(v2).png'), 'png');
 fs.writeFileSync(path.join(srcDir, 'icon.svg'), 'svg');
+// Starts with ".." but sits inside the source.
+fs.writeFileSync(path.join(srcDir, '..icon.png'), 'png');
 // Outside both the source and the workdir, reached by absolute path.
 fs.mkdirSync(path.join(tmp, 'elsewhere'));
 fs.writeFileSync(path.join(tmp, 'elsewhere', 'far.png'), 'png');
+// Inside the source, but pointing out of it.
+fs.symlinkSync(path.join(tmp, 'elsewhere', 'far.png'), path.join(srcDir, 'far-link.png'));
 fs.writeFileSync(path.join(srcDir, 'sub', '日本語 名前.png'), 'png');
 // What mermaid-cli leaves next to the markdown it rewrote.
 fs.writeFileSync(path.join(workdir, 'out-1.svg'), 'svg');
@@ -51,7 +55,19 @@ fragment: ![f](./icon.svg#symbol)
 
 query: ![q](./img.png?v=2)
 
-absolute: ![a](${path.join(tmp, 'elsewhere', 'far.png')})
+absolute: ![a](${path.join(srcDir, 'img.png')})
+
+dot-dot name: ![a](..icon.png)
+
+absolute outside: ![a](${path.join(tmp, 'elsewhere', 'far.png')})
+
+parent outside: ![a](../elsewhere/far.png)
+
+encoded parent outside: ![a](..%2Felsewhere%2Ffar.png)
+
+link outside: ![a](./far-link.png)
+
+[far]: ../elsewhere/far.png
 
 reference: ![r][ref]
 
@@ -83,13 +99,38 @@ const mdPath = path.join(workdir, 'out.md');
 fs.writeFileSync(mdPath, input);
 
 try {
-  const { missing } = prepareMarkdown(mdPath, srcDir, workdir);
+  const { missing, refused } = prepareMarkdown(mdPath, srcDir, workdir);
   const md = fs.readFileSync(mdPath, 'utf8');
 
   // A missing image still builds, so it has to be reported; a URL, a data URI
   // and mermaid-cli's own output are not missing.
   assert.deepEqual(missing, ['./nope.png'], 'only the missing local file should be reported');
   const line = (label) => md.split('\n').find((l) => l.startsWith(label));
+
+  // A file outside the source directory is not copied in, however it is
+  // reached: a document from someone else could otherwise have any file the
+  // user can read served to the page and embedded in the PDF.
+  assert.deepEqual(
+    refused.sort(),
+    [
+      path.join(tmp, 'elsewhere', 'far.png'),
+      '../elsewhere/far.png',
+      '..%2Felsewhere%2Ffar.png',
+      './far-link.png',
+    ].sort(),
+    'every reference outside the source should be refused'
+  );
+  for (const label of ['absolute outside:', 'parent outside:', 'encoded parent outside:', 'link outside:']) {
+    assert.doesNotMatch(line(label), /_assets\//, `${label} should not be copied`);
+  }
+  assert.doesNotMatch(line('[far]:'), /_assets\//, 'a reference definition outside should not be copied');
+
+  // A root the caller adds, as merv does with the cwd, lets the same file in.
+  const widened = path.join(workdir, 'widened.md');
+  fs.writeFileSync(widened, '![a](../elsewhere/far.png)\n');
+  const wide = prepareMarkdown(widened, srcDir, workdir, [srcDir, tmp]);
+  assert.deepEqual(wide.refused, [], 'a file under an added root should be accepted');
+  assert.match(fs.readFileSync(widened, 'utf8'), /_assets\//, 'a file under an added root should be copied');
 
   for (const label of [
     'plain:',
@@ -110,7 +151,7 @@ try {
     'reference definitions should point at a copied asset'
   );
 
-  for (const label of ['parentheses:', 'fragment:', 'query:', 'absolute:']) {
+  for (const label of ['parentheses:', 'fragment:', 'query:', 'absolute:', 'dot-dot name:']) {
     assert.match(line(label), /_assets\//, `${label} should point at a copied asset`);
   }
   assert.match(line('parentheses:'), /\]\(_assets\/[\w.-]+\)$/, 'the whole parenthesised path should be replaced');

@@ -72,15 +72,20 @@ directory, which is the place to look when a PDF comes out wrong.
 
 An image or other local file the document points at but `merv` cannot find
 next to it is reported on stderr. The build still goes ahead, since the PDF
-is otherwise fine, so watch for the warning.
+is otherwise fine, so watch for the warning. So is one `merv` leaves out for
+lying outside the input's directory; see
+[Security and limitations](#security-and-limitations).
 
 ### Local themes and stylesheets
 
 `-T ./my-theme.css`, and paths in a config's `-T`, `--style` and
 `--user-style`, are resolved against the current directory, the same as the
-paths `mermaid-cli` is given. A stylesheet file is copied in alongside the
-document, so one that pulls in other files by relative path — `@import`,
-fonts, background images — loses them. Give such a theme as a directory with
+paths `mermaid-cli` is given. A theme counts as a local path only when it is
+written as one — starting with `./`, `../` or `/`, or ending in `.css` — so
+write `-T ./my-theme` for a theme directory; `-T my-theme` names a package.
+A stylesheet file is copied in alongside the document, so one that pulls in
+other files by relative path — `@import`, fonts, background images — loses
+them. Give such a theme as a directory with
 a `package.json` instead, which `vivliostyle` installs whole.
 
 ### Page breaks
@@ -150,11 +155,48 @@ content: it sets arguments for the browser-driving tools `merv` runs, and
 `vivliostyle`'s `--config` imports JavaScript. Running `merv` inside such a
 repository uses its `merv.json`.
 
-## Input documents
+## Security and limitations
 
-Only convert Markdown you trust. Raw HTML in it, scripts included, is rendered
-by a headless Chrome that can read local files `merv` can read and reach
-external URLs.
+`merv` does nothing more dangerous than `vivliostyle` does: a document gets
+the same reach under `merv` as under `vivliostyle` itself, scripts included,
+and what `merv` adds — copying images, picking up themes, writing the PDF —
+is kept from reaching any further. **Only convert documents you trust**: the
+first rule below is why. Each rule also limits what a document of your own
+can do.
+
+- **A document's scripts run, as they do in `vivliostyle`.** A `<script>` in
+  the body, an event handler such as `onerror`, and a `script` in the
+  frontmatter are all executed, in a Chrome that `vivliostyle` starts with web
+  security off, so a script can request any URL your machine can reach during
+  the build. `merv` leaves this as `vivliostyle` sets it because math needs
+  it: `$...$` is typeset by MathJax, which the document loads from cdnjs as a
+  script of its own.
+- **To convert a document you do not trust, turn its scripts off** in a
+  `merv.json`, at the cost of its math, which then shows as raw TeX:
+
+  ```json
+  {"vivliostyle": ["--viewer-param", "allowScripts=false"]}
+  ```
+
+  Only the last `--viewer-param` counts, so join any other viewer settings
+  into the same value: `"allowScripts=false&pixelRatio=2"`.
+- **Remote images and stylesheets are fetched.** Rendering needs them,
+  so a document that names a URL — in `<img>`, `<link>`, CSS or a frontmatter
+  `link` — makes the build request it, including a URL only your machine or
+  network can reach. Do not convert a document you do not trust where that
+  matters.
+- **Local files are included only from under the input's directory**, as
+  `vivliostyle` itself would load them. A reference that reaches further —
+  `../x.png`, an absolute path elsewhere, or a symlink pointing out — is left
+  out of the PDF and reported on stderr; a `file://` URL does not load either.
+- **A document cannot choose its theme.** A `vfm.theme` in its frontmatter is
+  ignored; the theme comes from `-T` or a `merv.json`.
+- **A theme is a local path only when written as one** — starting with `./`,
+  `../` or `/`, or ending in `.css`. Anything else, `-T my-theme` included, is
+  a package name, so a directory in the current directory cannot stand in for
+  a theme you did not name. Write `-T ./my-theme` for a theme directory.
+- **A `merv.json` is code.** It is not covered by any of the above; see
+  [Configuration](#configuration).
 
 ## Troubleshooting
 

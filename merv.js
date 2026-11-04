@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { createRequire } from 'node:module';
 import { spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -82,36 +83,53 @@ function runTool(pkgName, binName, args, cwd = process.cwd()) {
   }
 }
 
+// Matched on the ".." segment, not the prefix: "..icon.png" is a file inside.
+function isInside(dir, p) {
+  const rel = path.relative(dir, p);
+  return rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+}
+
 // Where a reference in the intermediate markdown points: 'workdir' when it
-// already resolves there, the source file to copy in, or null when it resolves
-// nowhere.
-function resolveAsset(ref, srcDir, workdir) {
+// already resolves there, the source file to copy in, 'outside' when that file
+// lies outside every one of roots, or null when it resolves nowhere.
+//
+// A copied file is served to the page and, if it is an image, embedded in the
+// PDF, so a document converted from someone else could otherwise pull in any
+// file the user can read: "../../.config/x.png", an absolute path, or a
+// symlink in the repository pointing out of it. The check is on the real path
+// so the symlink cannot dodge it.
+function resolveAsset(ref, srcDir, workdir, roots) {
   const candidates = [ref];
   try {
     candidates.push(decodeURIComponent(ref));
   } catch {}
+  let outside = false;
   for (const candidate of candidates) {
     // mermaid-cli writes the diagrams it extracted next to the intermediate
     // markdown, so those references already resolve and must be left alone.
     // Only what lands inside the workdir counts: an absolute path or a "../"
     // resolves out of it, where vivliostyle's server cannot reach.
     const inWorkdir = path.resolve(workdir, candidate);
-    const rel = path.relative(workdir, inWorkdir);
-    if (rel && !rel.startsWith('..') && !path.isAbsolute(rel) && fs.existsSync(inWorkdir)) return 'workdir';
+    if (inWorkdir !== workdir && isInside(workdir, inWorkdir) && fs.existsSync(inWorkdir)) return 'workdir';
     const abs = path.resolve(srcDir, candidate);
-    if (fs.existsSync(abs) && fs.statSync(abs).isFile()) return abs;
+    if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) continue;
+    const real = fs.realpathSync(abs);
+    if (roots.some((root) => isInside(fs.realpathSync(root), real))) return abs;
+    outside = true;
   }
-  return null;
+  return outside ? 'outside' : null;
 }
 
 // Rework the markdown mermaid-cli produced into something vivliostyle can render
 // from the workdir: copy in the assets it still points at outside, and turn the
-// page break markers into elements vivliostyle breaks on. Returns the local
-// references that resolved nowhere.
-export function prepareMarkdown(mdPath, srcDir, workdir) {
+// page break markers into elements vivliostyle breaks on. Only files under one
+// of roots are copied. Returns the local references that resolved nowhere and
+// those left out for lying outside the roots.
+export function prepareMarkdown(mdPath, srcDir, workdir, roots = [srcDir]) {
   const assetsDir = path.join(workdir, '_assets');
   const copies = new Map();
   const missing = new Set();
+  const refused = new Set();
 
   const rewrite = (ref) => {
     if (/^[a-z][a-z0-9+.-]*:/i.test(ref) || ref.startsWith('//') || ref.startsWith('#')) return ref;
@@ -120,15 +138,16 @@ export function prepareMarkdown(mdPath, srcDir, workdir) {
     // the suffix still means something to the browser, so it rides along onto
     // the copy. The whole reference is tried first, for a file that really has
     // a "#" or "?" in its name.
-    let abs = resolveAsset(ref, srcDir, workdir);
+    let abs = resolveAsset(ref, srcDir, workdir, roots);
     let suffix = '';
     const split = ref.match(/^([^?#]+)([?#][\s\S]*)$/);
     if (abs === null && split) {
-      abs = resolveAsset(split[1], srcDir, workdir);
+      abs = resolveAsset(split[1], srcDir, workdir, roots);
       suffix = split[2];
     }
     if (abs === null) missing.add(ref);
-    if (abs === null || abs === 'workdir') return ref;
+    if (abs === 'outside') refused.add(ref);
+    if (abs === null || abs === 'workdir' || abs === 'outside') return ref;
     // Flatten and sanitize: the copy has to sit under the workdir with a name
     // that needs no URL escaping, whatever the source path looked like.
     const name = `${copies.size}-${path.basename(abs).replace(/[^\w.-]/g, '_')}`;
@@ -148,7 +167,7 @@ export function prepareMarkdown(mdPath, srcDir, workdir) {
   if (DIAGRAM_REF.test(md)) rules.push(DIAGRAM_CSS);
   const style = rules.length ? `\n<style>\n${rules.join('\n')}\n</style>\n` : '';
   fs.writeFileSync(mdPath, md + style);
-  return { missing: [...missing] };
+  return { missing: [...missing], refused: [...refused] };
 }
 
 // `![alt](dest)`, allowing one level of brackets in the alt text and one level
@@ -443,6 +462,19 @@ export const VALUE_OPTIONS = new Set([
 // Variadic: they take values until the next token that looks like an option.
 const MULTI_VALUE_OPTIONS = new Set(['--theme', '--preflight-option']);
 
+// merv's own -T, unless the config names a theme. --theme is variadic, so a
+// second -T adds a theme rather than replacing the first, and the config's
+// would otherwise be applied on top of merv's default instead of in its place.
+// Read by commander, as vivliostyle reads it, since a token like "-m-theme=x"
+// names a theme and "--theme=x" after "-m-title" does not. Config tokens it
+// cannot read keep merv's -T; vivliostyleOutputs then refuses them anyway.
+export function themeArgs(theme, configTokens) {
+  try {
+    if (parseVivliostyle(configTokens).opts.theme !== undefined) return [];
+  } catch {}
+  return ['-T', theme];
+}
+
 // Used to rewrite paths in place, which needs each value's position. A misread
 // here costs a theme that is not found; the outputs, where a misread could cost
 // files, are read by vivliostyleOutputs instead.
@@ -492,6 +524,10 @@ const PATH_OPTIONS = new Set(['--theme', '--style', '--user-style', '--config', 
 // The ones whose file the browser loads from vivliostyle's server.
 const SERVED_OPTIONS = new Set(['--theme', '--style', '--user-style']);
 
+function looksLikePath(value) {
+  return path.isAbsolute(value) || /^\.\.?([\\/]|$)/.test(value) || /\.css$/i.test(value);
+}
+
 // Point the file values among vivliostyle tokens at something vivliostyle can
 // use from the workdir it runs in. A relative path is resolved against baseDir,
 // and only when it exists there: the same options take package names
@@ -503,11 +539,20 @@ const SERVED_OPTIONS = new Set(['--theme', '--style', '--user-style']);
 // adds an output to the one merv asks for; it names a file still to be
 // written, so it is resolved whether or not it exists, since left relative it
 // would land in the workdir and be deleted with it.
+//
+// A theme value is taken for a local path only when it is written as one --
+// "./x", "../x", absolute, or a .css file -- and is otherwise a package
+// specifier, the way vivliostyle reads it. Probing every value would let a
+// directory that happens to be named "@vivliostyle/theme-techbook" in the cwd
+// of a cloned repository stand in for merv's default theme unasked. A URL is
+// never a local path either.
 export function resolvePathArgs(tokens, baseDir, workdir) {
   let copies = 0;
   const resolve = (option, value) => {
     const abs = path.resolve(baseDir, value);
     if (option === '--output') return abs;
+    if (/^[a-z][a-z0-9+.-]+:/i.test(value)) return value;
+    if (option === '--theme' && !looksLikePath(value)) return value;
     if (!fs.existsSync(abs)) return value;
     if (!SERVED_OPTIONS.has(option) || !fs.statSync(abs).isFile()) return abs;
     const dir = path.join(workdir, '_styles');
@@ -561,6 +606,13 @@ const FLAG_SHORT_OPTIONS = { '-m': '--crop-marks', '-d': '--single-doc', '-p': '
 // the deps test holds the two lists to its --help. Arguments this parse cannot
 // read are refused rather than passed on unchecked.
 export function vivliostyleOutputs(args, cwd) {
+  return parseVivliostyle(args).outputs.map((output) => path.resolve(cwd, output));
+}
+
+// The build arguments as vivliostyle's own commander reads them: its options,
+// and every -o in order, since a later one adds an output rather than
+// replacing the earlier.
+function parseVivliostyle(args) {
   const req = createRequire(createRequire(import.meta.url).resolve('@vivliostyle/cli/package.json'));
   const { Command } = req('commander');
   const shortOf = Object.fromEntries(
@@ -583,7 +635,7 @@ export function vivliostyleOutputs(args, cwd) {
   } catch (err) {
     throw new Error(`could not read the vivliostyle arguments in the config: ${err.message}`);
   }
-  return outputs.map((output) => path.resolve(cwd, output));
+  return { opts: program.opts(), outputs };
 }
 
 // Refuse a config output that would cost the user files. An -o without an
@@ -594,13 +646,9 @@ export function vivliostyleOutputs(args, cwd) {
 // be written there directly, overwriting the old PDF before the build has
 // succeeded, which is what commitPdf is there to prevent.
 export function checkConfigOutputs(outputs, { pdf, protect }) {
-  const contains = (dir, p) => {
-    const rel = path.relative(dir, p);
-    return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
-  };
   for (const output of outputs) {
     for (const dir of protect) {
-      if (contains(output, dir)) throw new Error(`config output ${output} contains ${dir}, which it could delete`);
+      if (isInside(output, dir)) throw new Error(`config output ${output} contains ${dir}, which it could delete`);
     }
     if (output === pdf) throw new Error(`config output ${output} is merv's own output; drop it from the config`);
   }
@@ -625,9 +673,13 @@ export function commitPdf(built, target) {
     throw new Error(`vivliostyle exited 0 but ${built} is not a complete PDF`);
   }
   fs.mkdirSync(path.dirname(target), { recursive: true });
-  const temp = path.join(path.dirname(target), `.${path.basename(target)}.${process.pid}.tmp`);
+  // Random and created exclusively ("wx"): with a name anyone could predict, a
+  // link planted there ahead of time in a shared output directory would be
+  // followed, and the file it points at overwritten with the PDF. The target's
+  // own name is left out so a name near the length limit still fits.
+  const temp = path.join(path.dirname(target), `.merv-${crypto.randomBytes(6).toString('hex')}.tmp`);
   try {
-    fs.writeFileSync(temp, pdf);
+    fs.writeFileSync(temp, pdf, { flag: 'wx' });
     fs.renameSync(temp, target);
   } catch (err) {
     fs.rmSync(temp, { force: true });
@@ -666,14 +718,22 @@ function main() {
     else fs.rmSync(workdir, { recursive: true, force: true });
   });
 
-  // vivliostyle reinstalls <cwd>/themes on every build, so the directory cannot
-  // be shared live between runs -- two installs racing in it fail with ENOTEMPTY.
+  // vivliostyle installs into <cwd>/themes during a build, so the directory
+  // cannot be shared live between runs -- two installs racing in it fail with
+  // ENOTEMPTY.
   // Seed a private copy from the cache instead, which leaves the install with
   // nothing to fetch, and publish it back below.
   const themes = path.join(cacheRoot, 'themes');
   const stagedThemes = path.join(workdir, 'themes');
   try {
-    fs.cpSync(themes, stagedThemes, { recursive: true });
+    // A symlink in the cache is a local theme a run in some other directory
+    // was given. Carried over, it would be served here too, to a document that
+    // vivliostyle run on its own would never show it to; vivliostyle relinks
+    // the local themes this run names.
+    fs.cpSync(themes, stagedThemes, {
+      recursive: true,
+      filter: (src) => !fs.lstatSync(src).isSymbolicLink(),
+    });
   } catch {
     // No cache yet, or another run was mid-publish: install from scratch.
   }
@@ -693,7 +753,7 @@ function main() {
     'A4',
     '-o',
     builtPdf,
-    ...resolvePathArgs(['-T', theme, ...config.vivliostyle], process.cwd(), workdir),
+    ...resolvePathArgs([...themeArgs(theme, config.vivliostyle), ...config.vivliostyle], process.cwd(), workdir),
   ];
   // Checked on the very arguments vivliostyle will get, before either tool runs.
   try {
@@ -719,8 +779,12 @@ function main() {
   ]);
   // A missing image still builds, as Chrome's broken-image icon, so the exit
   // status alone would never tell the user.
-  const { missing } = prepareMarkdown(outMd, srcDir, workdir);
+  // Only the input's directory, not the cwd as well: vivliostyle building the
+  // same document itself loads nothing from outside it, and merv reaches no
+  // further than vivliostyle does.
+  const { missing, refused } = prepareMarkdown(outMd, srcDir, workdir);
   for (const ref of missing) console.error(`merv: referenced file not found: ${ref} (looked in ${srcDir})`);
+  for (const ref of refused) console.error(`merv: referenced file is outside ${srcDir}, so not included: ${ref}`);
   runTool('@vivliostyle/cli', 'vivliostyle', vivliostyleArgs, workdir);
   try {
     commitPdf(builtPdf, pdf);

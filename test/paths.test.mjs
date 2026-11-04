@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { resolvePathArgs } from '../merv.js';
+import { resolvePathArgs, themeArgs } from '../merv.js';
 import { pageCount } from './pdf.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -45,6 +45,35 @@ try {
     resolve(['-T', '@vivliostyle/theme-slide', '--style', 'https://example.com/a.css', '--title', 'a.css']),
     ['-T', '@vivliostyle/theme-slide', '--style', 'https://example.com/a.css', '--title', 'a.css']
   );
+  // A theme written as a package name stays one even when the cwd holds a
+  // directory by that name: a cloned repository could otherwise replace merv's
+  // default theme without the user asking for any theme at all.
+  fs.mkdirSync(path.join(tmp, '@vivliostyle', 'theme-techbook'), { recursive: true });
+  fs.mkdirSync(path.join(tmp, 'bare-theme'));
+  assert.deepEqual(
+    resolve(['-T', '@vivliostyle/theme-techbook', 'bare-theme']),
+    ['-T', '@vivliostyle/theme-techbook', 'bare-theme'],
+    'a package-shaped theme should not be taken for a local directory'
+  );
+  // --theme is variadic, so a config's -T used to be applied on top of merv's
+  // default rather than in its place. merv drops its own -T when the config
+  // names a theme in any spelling commander accepts, and keeps it when a
+  // theme-like token is only another option's value.
+  assert.deepEqual(themeArgs('dflt', []), ['-T', 'dflt']);
+  for (const tokens of [
+    ['-T', './b.css'],
+    ['--theme', 'x'],
+    ['--theme=x'],
+    ['-T./b.css'],
+    ['-p', '-T', 'x'],
+    ['-m-theme=x'],
+  ]) {
+    assert.deepEqual(themeArgs('dflt', tokens), [], `a config with ${tokens.join(' ')} should replace the theme`);
+  }
+  for (const tokens of [['--title', '-T'], ['-m-title', '--theme=./b.css']]) {
+    assert.deepEqual(themeArgs('dflt', tokens), ['-T', 'dflt'], `${tokens.join(' ')} names a title, not a theme`);
+  }
+
   assert.equal(resolve(['--style', 'a.css', 'a.css'])[2], 'a.css', '--style takes one value only');
   assert.equal(resolve(['--title', '--style=a.css'])[1], '--style=a.css', 'a title is not a stylesheet');
   const joined = resolve(['-T./a.css'])[0];
@@ -73,6 +102,23 @@ try {
   });
   assert.equal(result.status, 0, `a relative theme should build: ${result.stdout}${result.stderr}`);
   assert.equal(pageCount(path.join(tmp, 'doc.pdf')), 3, 'the relative theme should be applied');
+
+  // A document must not pick its own theme. vivliostyle reads vfm.theme from
+  // frontmatter only for entries listed in a vivliostyle config, not for the
+  // single input merv passes; were a vivliostyle update to start honouring it
+  // there, a document converted from someone else could choose a package for
+  // vivliostyle to install, overriding -T. The same theme that gave 3 pages
+  // above has to leave this at 1.
+  fs.writeFileSync(
+    path.join(tmp, 'themed.md'),
+    `---\nvfm:\n  theme: ${JSON.stringify(path.join(tmp, 'theme.css'))}\n---\n\nintro\n\n# one\n\n# two\n`
+  );
+  const themed = spawnSync(process.execPath, [merv, '--no-config', 'themed.md', '-o', 'themed.pdf'], {
+    cwd: tmp,
+    encoding: 'utf8',
+  });
+  assert.equal(themed.status, 0, `a document naming a theme should build: ${themed.stdout}${themed.stderr}`);
+  assert.equal(pageCount(path.join(tmp, 'themed.pdf')), 1, "the document's own theme should be ignored");
 
   console.log('paths test passed');
 } finally {

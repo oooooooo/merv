@@ -36,6 +36,16 @@ try {
     'the staging file should not be left behind'
   );
 
+  // The staging file used to be named after the pid, so a link planted under
+  // that name in a shared output directory was followed and its target
+  // overwritten. Nothing at that name may be touched now.
+  const victim = at('victim.txt');
+  fs.writeFileSync(victim, 'untouched');
+  fs.symlinkSync(victim, at(`.doc.pdf.${process.pid}.tmp`));
+  commitPdf(at('built.pdf'), target);
+  assert.equal(fs.readFileSync(victim, 'utf8'), 'untouched', 'a planted link should not be followed');
+  fs.rmSync(at(`.doc.pdf.${process.pid}.tmp`));
+
   // vivliostyle made missing parent directories when it wrote the target
   // itself, so commitPdf has to keep doing so.
   const nested = at('a/b/doc.pdf');
