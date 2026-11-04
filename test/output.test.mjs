@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { checkConfigOutputs, commitPdf, outputPath, vivliostyleOutputs } from '../merv.js';
+import { checkConfigOutputs, commitPdf, outputPath, vivliostyleOutputs, workName } from '../merv.js';
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'merv-output-'));
 const at = (name) => path.join(tmp, name);
@@ -45,6 +45,15 @@ try {
   commitPdf(at('built.pdf'), target);
   assert.equal(fs.readFileSync(victim, 'utf8'), 'untouched', 'a planted link should not be followed');
   fs.rmSync(at(`.doc.pdf.${process.pid}.tmp`));
+
+  // The workdir's files are named after the input, because the child tools
+  // print their names; only characters a link needs no escaping for are kept,
+  // and a name that would not start with one is "out".
+  assert.equal(workName('docs/README.md'), 'README');
+  assert.equal(workName('my doc (v2).md'), 'my_doc__v2_');
+  assert.equal(workName('notes.markdown'), 'notes.markdown');
+  assert.equal(workName('.md'), 'out');
+  assert.equal(workName('-x.md'), 'out');
 
   // vivliostyle made missing parent directories when it wrote the target
   // itself, so commitPdf has to keep doing so.

@@ -24,6 +24,10 @@ try {
     /\S/,
     'mermaid-cli/vivliostyle output should stream through'
   );
+  // The tools name the copy in the workdir, which used to be out.pdf whatever
+  // the input; merv then names the file the user actually gets.
+  assert.match(result.stdout + result.stderr, /Finished building .*sample\.pdf/, 'named after the input');
+  assert.ok(result.stderr.includes(`merv: wrote ${pdf}`), 'merv should say where the PDF is');
   console.log('smoke test passed');
 } finally {
   fs.rmSync(pdf, { force: true });

@@ -164,7 +164,8 @@ export function prepareMarkdown(mdPath, srcDir, workdir, roots = [srcDir]) {
   // Appended, not prepended, so YAML frontmatter stays on the first line.
   const rules = [];
   if (md.includes(PAGE_BREAK_HTML)) rules.push(PAGE_BREAK_CSS);
-  if (DIAGRAM_REF.test(md)) rules.push(DIAGRAM_CSS);
+  const name = path.basename(mdPath, '.md');
+  if (diagramRef(name).test(md)) rules.push(diagramCss(name));
   const style = rules.length ? `\n<style>\n${rules.join('\n')}\n</style>\n` : '';
   fs.writeFileSync(mdPath, md + style);
   return { missing: [...missing], refused: [...refused] };
@@ -185,17 +186,33 @@ const PAGE_BREAK_CSS = [
   '.merv-pagebreak { break-after: page !important; page-break-after: always !important; }',
   ':has(> .merv-pagebreak) { display: block !important; height: auto !important; }',
 ].join('\n');
-// mermaid-cli names each diagram after the markdown it writes, out.md, and
-// links it relative to it. Only the destination is matched: accDescr becomes
-// the alt text and accTitle a title after it, and either can hold anything.
-const DIAGRAM_REF = /\]\(\.\/out-\d+\.\w+(?=[\s)])/;
+// mermaid-cli names each diagram after the markdown it writes, "<name>.md" to
+// "<name>-<n>.svg", and links it relative to it. Only the destination is
+// matched: accDescr becomes the alt text and accTitle a title after it, and
+// either can hold anything.
+const diagramRef = (name) => new RegExp(`\\]\\(\\./${escapeRegExp(name)}-\\d+\\.\\w+(?=[\\s)])`);
 // A diagram is an image and cannot be split across pages, so a tall one ran on
 // over two. Vivliostyle measures vh against the page area, so this fits it to
 // whatever margins the theme sets. Block, so the line box holding an inline
 // image adds no height; 95vh leaves room for the paragraph's own margins. Those
 // are em, but vivliostyle ignored calc(100vh - 2.5em) when it was tried.
-const DIAGRAM_CSS =
-  'img[src^="./out-"] { display: block; margin: 0 auto; max-width: 100%; max-height: 95vh; }';
+const diagramCss = (name) =>
+  `img[src^="./${name}-"] { display: block; margin: 0 auto; max-width: 100%; max-height: 95vh; }`;
+
+function escapeRegExp(s) {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+// The name the intermediate files take in the workdir, from the input's:
+// mermaid-cli and vivliostyle print them as they work, and "Finished building
+// out.pdf" read as a file the user never got. Only characters a link needs no
+// escaping for are kept, since mermaid-cli writes its diagram links unescaped;
+// a name that would start with anything else, as ".md" or "-x.md" would, is
+// "out".
+export function workName(input) {
+  const name = path.basename(input).replace(/\.md$/i, '').replace(/[^\w.-]/g, '_');
+  return /^\w/.test(name) ? name : 'out';
+}
 
 function transformMarkdown(md, rewrite) {
   // A rewritten name is plain ASCII with no spaces, so whatever delimiters the
@@ -728,8 +745,7 @@ export function mermaidExportTarget({ output, artefacts, outputFormat }, input) 
 // The diagrams mmdc names after an export, in the given extension or, when
 // none is given, in any format mmdc writes.
 function diagramPattern(name, ext) {
-  const escape = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  return new RegExp(`^${escape(name)}-(\\d+)${ext ? escape(ext) : '\\.(?:svg|png|pdf)'}$`);
+  return new RegExp(`^${escapeRegExp(name)}-(\\d+)${ext ? escapeRegExp(ext) : '\\.(?:svg|png|pdf)'}$`);
 }
 
 // Advice for an export that goes ahead but may not be what the user meant,
@@ -881,8 +897,8 @@ function main() {
   }
 
   const pdf = outputPath(input, output);
-  const outMd = path.join(workdir, 'out.md');
-  const builtPdf = path.join(workdir, 'out.pdf');
+  const outMd = path.join(workdir, `${workName(input)}.md`);
+  const builtPdf = path.join(workdir, `${workName(input)}.pdf`);
   // Run from workdir: vivliostyle auto-loads vivliostyle.config.* from its cwd,
   // and such a config would override the entry/output we pass on the command line.
   // That same move would send a relative theme or stylesheet looking in the
@@ -966,6 +982,9 @@ function main() {
     process.exit(1);
   }
   exportAhead = null;
+  // The tools above name the copy in the workdir; this is the file the user
+  // gets.
+  console.error(`merv: wrote ${pdf}`);
   for (const note of exportNotes) console.error(`merv: ${note}`);
 
   // Swap the freshly installed themes in so the next run starts from them. The
