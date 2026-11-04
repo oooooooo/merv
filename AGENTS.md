@@ -106,8 +106,9 @@ undoing any of them.
   from a working copy. Where npm is set to `ignore-scripts`, as on the
   maintainer's machine, `prepublishOnly` does not run, hence the explicit
   `npm test`.
-- **`npm run install:bin` installs the committed `HEAD` into `~/bin`** the
-  same way: from a fresh clone, packed by npm 11. It unpacks the tarball and
+- **`npm run install:bin` installs the committed `HEAD` into `~/bin`**, or
+  the bin directory given after `--`, the same way: from a fresh clone,
+  packed by npm 11. It unpacks the tarball and
   runs `npm ci` there (`scripts/install-bin.sh`) rather than
   `npm install -g ./merv.tgz`: npm reads no shrinkwrap from a local tarball or
   directory, so that resolved the tree afresh, installing the `trim` 0.0.1 the
