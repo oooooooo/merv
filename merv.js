@@ -89,9 +89,16 @@ function isInside(dir, p) {
   return rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
 }
 
-// Where a reference in the intermediate markdown points: 'workdir' when it
-// already resolves there, the source file to copy in, 'outside' when that file
-// lies outside every one of roots, or null when it resolves nowhere.
+// Where a reference in the intermediate markdown points, as one of:
+//   { diagram }          a diagram mermaid-cli wrote, by its directory's name
+//   { copy }             the source file to copy in
+//   { outside, throughLink }
+//                        a file outside every one of roots, at its real path
+//                        outside; throughLink when the reference reads as
+//                        inside a root and a symlink took it out, which is
+//                        worth telling the user, as "outside" alone reads as
+//                        wrong
+//   null                 nothing
 //
 // A copied file is served to the page and, if it is an image, embedded in the
 // PDF, so a document converted from someone else could otherwise pull in any
@@ -103,33 +110,35 @@ function resolveAsset(ref, srcDir, workdir, roots) {
   try {
     candidates.push(decodeURIComponent(ref));
   } catch {}
-  let outside = false;
+  let found = null;
   for (const candidate of candidates) {
-    // mermaid-cli writes the diagrams it extracted next to the intermediate
-    // markdown, so those references already resolve and must be left alone.
-    // Only what lands inside the workdir counts: an absolute path or a "../"
-    // resolves out of it, where vivliostyle's server cannot reach.
-    const inWorkdir = path.resolve(workdir, candidate);
-    if (inWorkdir !== workdir && isInside(workdir, inWorkdir) && fs.existsSync(inWorkdir)) return 'workdir';
+    // The diagrams mermaid-cli extracted already resolve, and must be left
+    // alone. Only their own directory counts, so a document cannot name one.
+    const inWorkdir = path.relative(workdir, path.resolve(workdir, candidate)).split(path.sep);
+    if (inWorkdir.length > 1 && inWorkdir[0].startsWith(DIAGRAMS_PREFIX)) {
+      if (fs.existsSync(path.join(workdir, ...inWorkdir))) return { diagram: inWorkdir[0] };
+    }
     const abs = path.resolve(srcDir, candidate);
     if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) continue;
     const real = fs.realpathSync(abs);
-    if (roots.some((root) => isInside(fs.realpathSync(root), real))) return abs;
-    outside = true;
+    if (roots.some((root) => isInside(fs.realpathSync(root), real))) return { copy: abs };
+    found = { outside: real, throughLink: roots.some((root) => isInside(path.resolve(root), abs)) };
   }
-  return outside ? 'outside' : null;
+  return found;
 }
 
 // Rework the markdown mermaid-cli produced into something vivliostyle can render
 // from the workdir: copy in the assets it still points at outside, and turn the
 // page break markers into elements vivliostyle breaks on. Only files under one
-// of roots are copied. Returns the local references that resolved nowhere and
-// those left out for lying outside the roots.
+// of roots are copied. Returns the local references that resolved nowhere, and
+// those left out for lying outside the roots as { ref, link }, link being
+// where a symlink took one that reads as inside.
 export function prepareMarkdown(mdPath, srcDir, workdir, roots = [srcDir]) {
   const assetsDir = path.join(workdir, '_assets');
   const copies = new Map();
   const missing = new Set();
-  const refused = new Set();
+  const refused = new Map();
+  let diagrams = null;
 
   const rewrite = (ref) => {
     if (/^[a-z][a-z0-9+.-]*:/i.test(ref) || ref.startsWith('//') || ref.startsWith('#')) return ref;
@@ -138,21 +147,22 @@ export function prepareMarkdown(mdPath, srcDir, workdir, roots = [srcDir]) {
     // the suffix still means something to the browser, so it rides along onto
     // the copy. The whole reference is tried first, for a file that really has
     // a "#" or "?" in its name.
-    let abs = resolveAsset(ref, srcDir, workdir, roots);
+    let found = resolveAsset(ref, srcDir, workdir, roots);
     let suffix = '';
     const split = ref.match(/^([^?#]+)([?#][\s\S]*)$/);
-    if (abs === null && split) {
-      abs = resolveAsset(split[1], srcDir, workdir, roots);
+    if (found === null && split) {
+      found = resolveAsset(split[1], srcDir, workdir, roots);
       suffix = split[2];
     }
-    if (abs === null) missing.add(ref);
-    if (abs === 'outside') refused.add(ref);
-    if (abs === null || abs === 'workdir' || abs === 'outside') return ref;
+    if (found === null) missing.add(ref);
+    if (found?.outside) refused.set(ref, found.throughLink ? found.outside : undefined);
+    if (found?.diagram) diagrams = found.diagram;
+    if (!found?.copy) return ref;
     // Flatten and sanitize: the copy has to sit under the workdir with a name
     // that needs no URL escaping, whatever the source path looked like.
-    const name = `${copies.size}-${path.basename(abs).replace(/[^\w.-]/g, '_')}`;
+    const name = `${copies.size}-${urlSafe(path.basename(found.copy))}`;
     fs.mkdirSync(assetsDir, { recursive: true });
-    fs.copyFileSync(abs, path.join(assetsDir, name));
+    fs.copyFileSync(found.copy, path.join(assetsDir, name));
     const newRef = `_assets/${name}${suffix}`;
     copies.set(ref, newRef);
     return newRef;
@@ -164,16 +174,17 @@ export function prepareMarkdown(mdPath, srcDir, workdir, roots = [srcDir]) {
   // Appended, not prepended, so YAML frontmatter stays on the first line.
   const rules = [];
   if (md.includes(PAGE_BREAK_HTML)) rules.push(PAGE_BREAK_CSS);
-  const name = path.basename(mdPath, '.md');
-  if (diagramRef(name).test(md)) rules.push(diagramCss(name));
+  if (diagrams) rules.push(diagramCss(diagrams));
   const style = rules.length ? `\n<style>\n${rules.join('\n')}\n</style>\n` : '';
   fs.writeFileSync(mdPath, md + style);
-  return { missing: [...missing], refused: [...refused] };
+  return { missing: [...missing], refused: [...refused].map(([ref, link]) => ({ ref, link })) };
 }
 
 // `![alt](dest)`, allowing one level of brackets in the alt text and one level
-// of balanced parentheses in the destination, as in "chart(v2).png".
-const INLINE_IMAGE = /(!\[(?:[^[\]]|\[[^\]]*\])*\]\(\s*)(<[^>]*>|(?:[^()\s]|\([^()\s]*\))*)/g;
+// of balanced parentheses in the destination, as in "chart(v2).png". A
+// backslash escapes the next character in the alt text, as mermaid-cli writes
+// a bracket in a diagram's description: "![a \[draft](./x-1.svg)".
+const INLINE_IMAGE = /(!\[(?:\\[\s\S]|[^[\]\\]|\[(?:\\[\s\S]|[^\]\\])*\])*\]\(\s*)(<[^>]*>|(?:[^()\s]|\([^()\s]*\))*)/g;
 const REFERENCE_DEFINITION = /^(\s{0,3}\[[^\]]+\]:\s*)(<[^>]*>|\S+)/;
 const HTML_SRC = /(<img\b[^>]*?\bsrc\s*=\s*)("[^"]*"|'[^']*'|[^\s>]+)/gi;
 const PAGE_BREAK = /<!--\s*pagebreak\s*-->/gi;
@@ -186,18 +197,26 @@ const PAGE_BREAK_CSS = [
   '.merv-pagebreak { break-after: page !important; page-break-after: always !important; }',
   ':has(> .merv-pagebreak) { display: block !important; height: auto !important; }',
 ].join('\n');
-// mermaid-cli names each diagram after the markdown it writes, "<name>.md" to
-// "<name>-<n>.svg", and links it relative to it. Only the destination is
-// matched: accDescr becomes the alt text and accTitle a title after it, and
-// either can hold anything.
-const diagramRef = (name) => new RegExp(`\\]\\(\\./${escapeRegExp(name)}-\\d+\\.\\w+(?=[\\s)])`);
+// The start of the name of the directory merv has mermaid-cli write the
+// PDF's diagrams in (its -a), which mermaid-cli then links as
+// "./_diagrams-<random>/<name>-<n>.svg". A directory of their own, because next
+// to the markdown they took the names the document's own images may have --
+// chapter.md's diagrams are chapter-1.svg and so on -- and with a random end,
+// because a document could have a folder by any fixed name.
+const DIAGRAMS_PREFIX = '_diagrams-';
 // A diagram is an image and cannot be split across pages, so a tall one ran on
 // over two. Vivliostyle measures vh against the page area, so this fits it to
 // whatever margins the theme sets. Block, so the line box holding an inline
 // image adds no height; 95vh leaves room for the paragraph's own margins. Those
 // are em, but vivliostyle ignored calc(100vh - 2.5em) when it was tried.
-const diagramCss = (name) =>
-  `img[src^="./${name}-"] { display: block; margin: 0 auto; max-width: 100%; max-height: 95vh; }`;
+const diagramCss = (dir) =>
+  `img[src^="./${dir}/"] { display: block; margin: 0 auto; max-width: 100%; max-height: 95vh; }`;
+
+// A file name the page can link to without escaping: mermaid-cli writes its
+// diagram links unescaped, and a copy's name goes into a link as it is.
+function urlSafe(name) {
+  return name.replace(/[^\w.-]/g, '_');
+}
 
 function escapeRegExp(s) {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -208,10 +227,13 @@ function escapeRegExp(s) {
 // out.pdf" read as a file the user never got. Only characters a link needs no
 // escaping for are kept, since mermaid-cli writes its diagram links unescaped;
 // a name that would start with anything else, as ".md" or "-x.md" would, is
-// "out".
+// "out". So is one vivliostyle would load as its own config, as without
+// --config it does any input named "vivliostyle.config*". And it is cut to 200 characters, as
+// vivliostyle's temporary copy adds 23 to it, past 255 a file too long to
+// create.
 export function workName(input) {
-  const name = path.basename(input).replace(/\.md$/i, '').replace(/[^\w.-]/g, '_');
-  return /^\w/.test(name) ? name : 'out';
+  const name = urlSafe(path.basename(input).replace(/\.md$/i, '')).slice(0, 200);
+  return /^\w/.test(name) && !name.startsWith('vivliostyle.config') ? name : 'out';
 }
 
 function transformMarkdown(md, rewrite) {
@@ -541,8 +563,28 @@ const PATH_OPTIONS = new Set(['--theme', '--style', '--user-style', '--config', 
 // The ones whose file the browser loads from vivliostyle's server.
 const SERVED_OPTIONS = new Set(['--theme', '--style', '--user-style']);
 
-function looksLikePath(value) {
-  return path.isAbsolute(value) || /^\.\.?([\\/]|$)/.test(value) || /\.css$/i.test(value);
+// A package as @vivliostyle/cli resolves it, so the copy it runs with.
+function requireAsVivliostyle(name) {
+  return createRequire(createRequire(import.meta.url).resolve('@vivliostyle/cli/package.json'))(name);
+}
+
+// The file or directory a -T value names, read in the steps vivliostyle's
+// parseTheme takes, or null for a package or something it cannot read: a file
+// whose name ends in ".css" is a stylesheet, and the rest is what the
+// npm-package-arg vivliostyle loads makes of it, a GitHub shorthand such as
+// "user/repo" read again as a path. Past the stylesheet test, the value alone
+// decides, so a directory in the cwd named like a package is not one.
+function localTheme(value, baseDir) {
+  const file = path.resolve(baseDir, value);
+  if (value.endsWith('.css') && fs.statSync(file, { throwIfNoEntry: false })?.isFile()) return file;
+  const npa = requireAsVivliostyle('npm-package-arg');
+  try {
+    let spec = npa(value, baseDir);
+    if (spec.type === 'git' && spec.saveSpec?.startsWith('github:')) spec = npa(`file:${value}`, baseDir);
+    return spec.type === 'directory' ? spec.fetchSpec : null;
+  } catch {
+    return null;
+  }
 }
 
 // Point the file values among vivliostyle tokens at something vivliostyle can
@@ -557,24 +599,22 @@ function looksLikePath(value) {
 // written, so it is resolved whether or not it exists, since left relative it
 // would land in the workdir and be deleted with it.
 //
-// A theme value is taken for a local path only when it is written as one --
-// "./x", "../x", absolute, or a .css file -- and is otherwise a package
-// specifier, the way vivliostyle reads it. Probing every value would let a
-// directory that happens to be named "@vivliostyle/theme-techbook" in the cwd
-// of a cloned repository stand in for merv's default theme unasked. A URL is
-// never a local path either.
+// A theme value is taken for a local path only when vivliostyle would take it
+// for one (localTheme). Probing every value would let a directory that happens
+// to be named "@vivliostyle/theme-techbook" in the cwd of a cloned repository
+// stand in for merv's default theme unasked. A URL is never a local path
+// either.
 export function resolvePathArgs(tokens, baseDir, workdir) {
   let copies = 0;
   const resolve = (option, value) => {
-    const abs = path.resolve(baseDir, value);
-    if (option === '--output') return abs;
+    if (option === '--output') return path.resolve(baseDir, value);
     if (/^[a-z][a-z0-9+.-]+:/i.test(value)) return value;
-    if (option === '--theme' && !looksLikePath(value)) return value;
-    if (!fs.existsSync(abs)) return value;
+    const abs = option === '--theme' ? localTheme(value, baseDir) : path.resolve(baseDir, value);
+    if (abs === null || !fs.existsSync(abs)) return value;
     if (!SERVED_OPTIONS.has(option) || !fs.statSync(abs).isFile()) return abs;
     const dir = path.join(workdir, '_styles');
     fs.mkdirSync(dir, { recursive: true });
-    const copy = path.join(dir, `${copies++}-${path.basename(abs).replace(/[^\w.-]/g, '_')}`);
+    const copy = path.join(dir, `${copies++}-${urlSafe(path.basename(abs))}`);
     fs.copyFileSync(abs, copy);
     return copy;
   };
@@ -630,8 +670,7 @@ export function vivliostyleOutputs(args, cwd) {
 // and every -o in order, since a later one adds an output rather than
 // replacing the earlier.
 function parseVivliostyle(args) {
-  const req = createRequire(createRequire(import.meta.url).resolve('@vivliostyle/cli/package.json'));
-  const { Command } = req('commander');
+  const { Command } = requireAsVivliostyle('commander');
   const shortOf = Object.fromEntries(
     Object.entries({ ...SHORT_OPTIONS, ...FLAG_SHORT_OPTIONS }).map(([short, long]) => [long, short])
   );
@@ -695,30 +734,57 @@ export function mermaidPaths(tokens) {
   return { input, output, artefacts, outputFormat };
 }
 
-// Refuse a config's mmdc -o or -a that the second mmdc run cannot honour
-// safely. A "--" would turn the -i, -o and -a merv repeats after the config
-// into stray arguments. And the export must not land on the input or on
+// Where a config's mmdc -o or -a sends the second mmdc run, or null when it
+// sets neither and there is no second run.
+export function mermaidExport(mermaid, input) {
+  if (mermaid.output === undefined && mermaid.artefacts === undefined) return null;
+  return mermaidExportTarget(mermaid, input);
+}
+
+// Refuse config mmdc tokens merv cannot add its own after safely, or an export
+// the second mmdc run cannot honour safely. A "--" would turn what merv adds
+// -- the -i, -o and -a it repeats after an -o or -a, the -e svg after -e pdf
+// -- into stray arguments. And the export must not land on the input or on
 // merv's PDF, which would be overwritten before the build is known to succeed.
 // mmdc stops on an -o whose directory does not exist with a bare message;
 // merv says what to do instead, before anything runs.
 export function checkMermaidExport(mermaid, tokens, { input, pdf }) {
-  const { output, artefacts } = mermaid;
-  if (output === undefined && artefacts === undefined) return;
-  if (tokens.includes('--')) throw new Error('a "--" in the config\'s "mermaid" cannot be combined with -o or -a');
+  const { output, artefacts, outputFormat } = mermaid;
+  const target = mermaidExport(mermaid, input);
+  if ((target || outputFormat === 'pdf') && tokens.includes('--')) {
+    throw new Error('a "--" in the config\'s "mermaid" cannot be combined with -o, -a or -e pdf');
+  }
+  if (!target) return;
   if (output === '') throw new Error('the config\'s mermaid -o is empty');
-  const target = mermaidExportTarget(mermaid, input);
-  if (target.markdown && (target.out === input || target.out === pdf)) {
+  if (target.markdown && [input, pdf].some((file) => target.out === file || sameFile(target.out, file))) {
     throw new Error(`the config's mermaid -o ${target.out} would overwrite the input or the PDF`);
   }
-  if (path.dirname(pdf) === target.dir && diagramPattern(target.name, target.ext).test(path.basename(pdf))) {
+  const isDiagram = (name) => diagramPattern(target.name, target.ext).test(name);
+  if (path.dirname(pdf) === target.dir && isDiagram(path.basename(pdf))) {
     throw new Error(`a diagram the config's mermaid -o or -a exports would overwrite ${pdf}`);
   }
+  // A file already there under a diagram's name may be the PDF or the input
+  // under another name, which mmdc would write through. A directory that
+  // cannot be listed, as one the user may only write into, has none to check.
+  let existing = [];
+  try {
+    existing = fs.readdirSync(target.dir).filter(isDiagram);
+  } catch {}
+  const linked = [pdf, input].find((file) => existing.some((name) => sameFile(path.join(target.dir, name), file)));
+  if (linked) throw new Error(`a diagram the config's mermaid -o or -a exports would overwrite ${linked}`);
   // mmdc creates -a, parents included, before it looks for -o's directory.
   const parent = path.dirname(target.out);
   const created = artefacts && isInside(parent, path.resolve(artefacts));
   if (output && output !== '-' && !created && !fs.existsSync(parent)) {
     throw new Error(`the config's mermaid -o needs ${parent}: create it, or change the -o`);
   }
+}
+
+// Whether two paths are one file under different names, as a symbolic or a
+// hard link makes them; compared as cp and fs.cp do, by device and inode.
+function sameFile(a, b) {
+  const [x, y] = [a, b].map((p) => fs.statSync(p, { throwIfNoEntry: false }));
+  return Boolean(x && y && x.dev === y.dev && x.ino === y.ino);
 }
 
 // Where mmdc puts an export, by its own rules (src/index.js): without -o it
@@ -743,9 +809,10 @@ export function mermaidExportTarget({ output, artefacts, outputFormat }, input) 
 }
 
 // The diagrams mmdc names after an export, in the given extension or, when
-// none is given, in any format mmdc writes.
+// none is given, in any format mmdc writes; the number is group 1 and the
+// extension group 2. mmdc counts from 1, with no leading zero.
 function diagramPattern(name, ext) {
-  return new RegExp(`^${escapeRegExp(name)}-(\\d+)${ext ? escapeRegExp(ext) : '\\.(?:svg|png|pdf)'}$`);
+  return new RegExp(`^${escapeRegExp(name)}-([1-9]\\d*)(${ext ? escapeRegExp(ext) : '\\.(?:svg|png|pdf)'})$`);
 }
 
 // Advice for an export that goes ahead but may not be what the user meant,
@@ -768,25 +835,42 @@ export function mermaidExportNotes(target, { srcDir, configPath }) {
   return notes;
 }
 
-// Files named like the export's diagrams, in any format mmdc writes, that the
-// export did not touch: mmdc overwrites what it writes and leaves an earlier
-// export's extras, including those of another format. Untouched means not
-// modified since `since`, less two seconds for file systems that keep coarse
-// times.
-export function staleDiagrams(target, since) {
+// The files named like the export's diagrams, in any format mmdc writes, each
+// with what changes when one is written over, to compare a later call with.
+export function diagramSnapshot(target) {
   const pattern = diagramPattern(target.name);
   let names;
   try {
     names = fs.readdirSync(target.dir);
   } catch {
-    return [];
+    return {};
   }
-  return names
-    .filter((name) => {
-      if (!pattern.test(name)) return false;
-      const stat = fs.statSync(path.join(target.dir, name), { throwIfNoEntry: false });
-      return stat?.isFile() && stat.mtimeMs < since - 2000;
-    })
+  const snapshot = {};
+  for (const name of names.filter((n) => pattern.test(n))) {
+    const stat = fs.statSync(path.join(target.dir, name), { throwIfNoEntry: false });
+    if (stat?.isFile()) snapshot[name] = `${stat.ino}:${stat.mtimeMs}:${stat.size}`;
+  }
+  return snapshot;
+}
+
+// The diagrams an earlier export left that this one, run since `before` was
+// taken, did not write over: mmdc overwrites what it writes and leaves an
+// earlier export's extras, including those of another format. Compared with
+// the snapshot rather than the clock, whose time a file server may not share.
+// mmdc numbers diagrams from 1 without a gap, so a file outside such a run,
+// as report-2024.pdf beside report.md is, is not one of its; nor is merv's own
+// PDF, which so does not start a run either.
+export function staleDiagrams(target, before, pdf) {
+  const now = diagramSnapshot(target);
+  delete now[path.relative(target.dir, pdf)];
+  const pattern = diagramPattern(target.name);
+  const inRunFromOne = (name) => {
+    const [, n, ext] = name.match(pattern);
+    for (let i = 1; i < Number(n); i++) if (!(`${target.name}-${i}${ext}` in now)) return false;
+    return true;
+  };
+  return Object.keys(now)
+    .filter((name) => now[name] === before[name] && inRunFromOne(name))
     .sort();
 }
 
@@ -797,10 +881,13 @@ export function staleDiagrams(target, since) {
 // workdir, so that guard never fires. And one that is merv's own output would
 // be written there directly, overwriting the old PDF before the build has
 // succeeded, which is what commitPdf is there to prevent.
+// protect holds [what, path] pairs, what naming the path for the message.
 export function checkConfigOutputs(outputs, { pdf, protect }) {
   for (const output of outputs) {
-    for (const dir of protect) {
-      if (isInside(output, dir)) throw new Error(`config output ${output} contains ${dir}, which it could delete`);
+    for (const [what, dir] of protect) {
+      if (!isInside(output, dir)) continue;
+      const where = dir === output ? '' : ` (${dir})`;
+      throw new Error(`config output ${output} holds ${what}${where}, which it could delete`);
     }
     if (output === pdf) throw new Error(`config output ${output} is merv's own output; drop it from the config`);
   }
@@ -824,18 +911,28 @@ export function commitPdf(built, target) {
   if (!pdf.subarray(0, 5).equals(Buffer.from('%PDF-')) || !/%%EOF\s*$/.test(tail)) {
     throw new Error(`vivliostyle exited 0 but ${built} is not a complete PDF`);
   }
-  fs.mkdirSync(path.dirname(target), { recursive: true });
   // Random and created exclusively ("wx"): with a name anyone could predict, a
   // link planted there ahead of time in a shared output directory would be
   // followed, and the file it points at overwritten with the PDF. The target's
-  // own name is left out so a name near the length limit still fits.
+  // own name is left out so a name near the length limit still fits; it goes
+  // in the message instead, as the staging file means nothing to the user.
   const temp = path.join(path.dirname(target), `.merv-${crypto.randomBytes(6).toString('hex')}.tmp`);
+  // Removed on failure only once this run has created it: before that, the
+  // name may be another's, or its directory may not be one to remove from.
+  let created = false;
   try {
-    fs.writeFileSync(temp, pdf, { flag: 'wx' });
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    const fd = fs.openSync(temp, 'wx');
+    created = true;
+    try {
+      fs.writeFileSync(fd, pdf);
+    } finally {
+      fs.closeSync(fd);
+    }
     fs.renameSync(temp, target);
   } catch (err) {
-    fs.rmSync(temp, { force: true });
-    throw err;
+    if (created) fs.rmSync(temp, { force: true });
+    throw new Error(`could not write ${target}: ${err.message}`);
   }
 }
 
@@ -854,7 +951,7 @@ function main() {
     if (args.configFile === undefined) configPath = locateConfig(process.cwd(), options);
     config = loadConfig(process.cwd(), options);
   } catch (err) {
-    console.error(err.message);
+    console.error(`merv: ${err.message}`);
     process.exit(1);
   }
   const output = args.output;
@@ -894,6 +991,9 @@ function main() {
     });
   } catch {
     // No cache yet, or another run was mid-publish: install from scratch.
+    // What was copied before the error goes too: vivliostyle took the half
+    // copied theme for installed and stopped on the files missing from it.
+    fs.rmSync(stagedThemes, { recursive: true, force: true });
   }
 
   const pdf = outputPath(input, output);
@@ -915,13 +1015,25 @@ function main() {
   ];
   // Checked on the very arguments vivliostyle will get, before either tool runs.
   let mermaid;
+  // Where a config's mermaid -o or -a sends a second mmdc run, or null.
+  let exportTarget = null;
   try {
-    const extra = vivliostyleOutputs(vivliostyleArgs.slice(1), workdir).filter((o) => o !== builtPdf);
-    checkConfigOutputs(extra, { pdf, protect: [process.cwd(), srcDir, path.resolve(input)] });
     mermaid = mermaidPaths(config.mermaid);
     if (mermaid.input !== undefined) {
       throw new Error('the input comes from the command line; drop -i from the config\'s "mermaid"');
     }
+    exportTarget = mermaidExport(mermaid, path.resolve(input));
+    // The export is written before vivliostyle runs, so a webpub output
+    // holding it would empty it again.
+    const protect = [
+      ['the current directory', process.cwd()],
+      ["the input's directory", srcDir],
+      ['the input', path.resolve(input)],
+    ];
+    if (exportTarget) protect.push(['the mermaid export', exportTarget.dir]);
+    if (exportTarget?.markdown) protect.push(['the mermaid export', exportTarget.out]);
+    const extra = vivliostyleOutputs(vivliostyleArgs.slice(1), workdir).filter((o) => o !== builtPdf);
+    checkConfigOutputs(extra, { pdf, protect });
     checkMermaidExport(mermaid, config.mermaid, { input: path.resolve(input), pdf });
   } catch (err) {
     console.error(`merv: ${err.message}`);
@@ -938,31 +1050,32 @@ function main() {
     '-o',
     outMd,
     '-a',
-    workdir,
+    fs.mkdtempSync(path.join(workdir, DIAGRAMS_PREFIX)),
   ];
   // Except for where mmdc writes: the build needs its own copy in the workdir,
   // so merv's paths are repeated after a config that sets -o or -a, and a
   // second run gives the user what those asked for. That run is mmdc's own,
   // so the files, their names and the links between them come out as mmdc
   // alone would write them, rather than as merv would imitate it.
-  const exporting = mermaid.output !== undefined || mermaid.artefacts !== undefined;
-  runTool('@mermaid-js/mermaid-cli', 'mmdc', [...own, ...config.mermaid, ...(exporting ? own : [])]);
+  // Diagrams in PDF format are for the export only: the build's are images in
+  // the page, which an <img> cannot show as a PDF.
+  const ownFormat = mermaid.outputFormat === 'pdf' ? ['-e', 'svg'] : [];
+  runTool('@mermaid-js/mermaid-cli', 'mmdc', [...own, ...config.mermaid, ...(exportTarget ? own : []), ...ownFormat]);
   // Printed once the PDF is in place, after vivliostyle's output rather than
   // lost above it.
   let exportNotes = [];
-  if (exporting) {
-    const target = mermaidExportTarget(mermaid, path.resolve(input));
+  if (exportTarget) {
     // Set before the run, which can fail having written part of the export.
     exportAhead =
-      `the mermaid export in ${target.dir} may be updated, but ${pdf} is not; ` +
+      `the mermaid export in ${exportTarget.dir} may be updated, but ${pdf} is not; ` +
       'fix the error above and run merv again';
-    const since = Date.now();
+    const before = diagramSnapshot(exportTarget);
     runTool('@mermaid-js/mermaid-cli', 'mmdc', ['-i', path.resolve(input), ...config.mermaid]);
-    exportNotes = mermaidExportNotes(target, { srcDir, configPath });
-    const stale = staleDiagrams(target, since);
+    exportNotes = mermaidExportNotes(exportTarget, { srcDir, configPath });
+    const stale = staleDiagrams(exportTarget, before, pdf);
     if (stale.length) {
       exportNotes.push(
-        `${target.dir} has diagrams this export did not write: ${stale.join(', ')}; delete them if unused`
+        `${exportTarget.dir} has diagrams this export did not write: ${stale.join(', ')}; delete them if unused`
       );
     }
   }
@@ -973,12 +1086,15 @@ function main() {
   // further than vivliostyle does.
   const { missing, refused } = prepareMarkdown(outMd, srcDir, workdir);
   for (const ref of missing) console.error(`merv: referenced file not found: ${ref} (looked in ${srcDir})`);
-  for (const ref of refused) console.error(`merv: referenced file is outside ${srcDir}, so not included: ${ref}`);
+  for (const { ref, link } of refused) {
+    const leads = link ? `, a link to ${link}` : '';
+    console.error(`merv: referenced file is outside ${srcDir}, so not included: ${ref}${leads}`);
+  }
   runTool('@vivliostyle/cli', 'vivliostyle', vivliostyleArgs, workdir);
   try {
     commitPdf(builtPdf, pdf);
   } catch (err) {
-    console.error(err.message);
+    console.error(`merv: ${err.message}`);
     process.exit(1);
   }
   exportAhead = null;

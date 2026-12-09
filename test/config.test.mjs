@@ -111,6 +111,7 @@ try {
   });
   assert.equal(rejected.status, 1, 'a rejected config should exit 1');
   assert.doesNotMatch(rejected.stderr, /at \w+ \(/, 'a rejected config should not print a stack');
+  assert.ok(rejected.stderr.startsWith(`merv: ${at('cwd')}: `), `named as merv's message: ${rejected.stderr}`);
 
   // An extensionless -o is a webpub directory, which vivliostyle empties before
   // writing: "-o ." would have deleted the project. It must stop before any
@@ -123,6 +124,35 @@ try {
   assert.equal(refused.status, 1, 'a config output holding the project should be refused');
   assert.match(refused.stderr, /which it could delete/);
   assert.ok(fs.existsSync(path.join(project, 'doc.md')), 'the input should survive');
+
+  // The same goes for a webpub directory holding where the mermaid export
+  // goes: mmdc wrote it first, and vivliostyle then emptied the directory.
+  for (const mermaid of [['-a', 'dist/diagrams'], ['-o', 'dist/doc.md']]) {
+    fs.writeFileSync(path.join(project, 'merv.json'), JSON.stringify({ mermaid, vivliostyle: ['-o', 'dist'] }));
+    const emptied = spawnSync(process.execPath, [merv, 'doc.md'], { cwd: project, encoding: 'utf8', env });
+    assert.equal(emptied.status, 1, `a webpub holding the export (${mermaid.join(' ')}) should be refused`);
+    assert.match(emptied.stderr, /^merv: config output \S*dist holds the mermaid export( \(\S*\))?, which it could delete$/m);
+    assert.ok(!fs.existsSync(path.join(project, 'dist')), 'nothing should have run');
+  }
+  // A "--" would turn the -e svg merv adds after -e pdf into an argument mmdc
+  // refuses, so it is refused first, with merv saying why.
+  fs.writeFileSync(path.join(project, 'merv.json'), JSON.stringify({ mermaid: ['-e', 'pdf', '--'] }));
+  const dashes = spawnSync(process.execPath, [merv, 'doc.md'], { cwd: project, encoding: 'utf8', env });
+  assert.equal(dashes.status, 1);
+  assert.match(dashes.stderr, /^merv: a "--" in the config's "mermaid" cannot be combined with -o, -a or -e pdf$/m);
+
+  // The Markdown export counts on its own, when -a sends the diagrams away.
+  fs.mkdirSync(path.join(project, 'dist'));
+  fs.writeFileSync(path.join(project, 'dist', 'doc.md'), 'earlier export');
+  fs.writeFileSync(
+    path.join(project, 'merv.json'),
+    JSON.stringify({ mermaid: ['-o', 'dist/doc.md', '-a', 'figs'], vivliostyle: ['-o', 'dist'] })
+  );
+  const markdownOnly = spawnSync(process.execPath, [merv, 'doc.md'], { cwd: project, encoding: 'utf8', env });
+  assert.equal(markdownOnly.status, 1, 'a webpub holding the Markdown export should be refused');
+  assert.match(markdownOnly.stderr, /^merv: config output \S*dist holds the mermaid export \(\S*dist\/doc\.md\), which it could delete$/m);
+  assert.equal(fs.readFileSync(path.join(project, 'dist', 'doc.md'), 'utf8'), 'earlier export');
+  assert.ok(!fs.existsSync(path.join(project, 'figs')), 'nothing should have run');
 
   // End to end, by an effect the PDF can be measured for rather than by a build
   // that merely survives: tokens silently dropped would exit 0 all the same.

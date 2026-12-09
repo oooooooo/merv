@@ -1,9 +1,13 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import { checkConfigOutputs, commitPdf, outputPath, vivliostyleOutputs, workName } from '../merv.js';
+
+const merv = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'merv.js');
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'merv-output-'));
 const at = (name) => path.join(tmp, name);
@@ -54,6 +58,50 @@ try {
   assert.equal(workName('notes.markdown'), 'notes.markdown');
   assert.equal(workName('.md'), 'out');
   assert.equal(workName('-x.md'), 'out');
+  // vivliostyle loads an input named vivliostyle.config* as its config, and
+  // makes a file of its own from the name with 23 bytes more, which past 255
+  // bytes cannot be created; both used to stop the build.
+  assert.equal(workName('vivliostyle.config.md'), 'out');
+  assert.equal(workName('vivliostyle.config.js.md'), 'out');
+  assert.equal(workName('vivliostyle.config-extra.md'), 'out');
+  assert.equal(workName(`${'a'.repeat(300)}.md`), 'a'.repeat(200));
+  for (const name of ['vivliostyle.config.md', `${'a'.repeat(233)}.md`]) {
+    fs.writeFileSync(at(name), '# t\n');
+    const result = spawnSync(process.execPath, [merv, '--no-config', name], { cwd: tmp, encoding: 'utf8' });
+    assert.equal(result.status, 0, `${name.slice(0, 30)} should build: ${result.stdout}${result.stderr}`);
+    assert.ok(fs.existsSync(at(name.replace(/\.md$/, '.pdf'))), `${name.slice(0, 30)} should have its PDF`);
+  }
+
+  // A PDF that cannot be written is named, as merv's own message: the error
+  // alone named only the staging file, which the user never asked for.
+  const locked = at('locked');
+  fs.mkdirSync(locked);
+  fs.chmodSync(locked, 0o555);
+  try {
+    assert.throws(
+      () => commitPdf(at('built.pdf'), path.join(locked, 'doc.pdf')),
+      { message: new RegExp(`^could not write ${path.join(locked, 'doc.pdf')}: EACCES`) }
+    );
+    if (process.getuid?.() !== 0) {
+      fs.writeFileSync(at('small.md'), '# t\n');
+      const denied = spawnSync(process.execPath, [merv, '--no-config', 'small.md', '-o', 'locked/doc.pdf'], {
+        cwd: tmp,
+        encoding: 'utf8',
+      });
+      assert.equal(denied.status, 1);
+      assert.match(denied.stderr, new RegExp(`(?:^|\\n)merv: could not write ${path.join(locked, 'doc.pdf')}: EACCES[^\\n]*\\n$`));
+    }
+  } finally {
+    fs.chmodSync(locked, 0o755);
+  }
+  fs.writeFileSync(at('a-file'), '');
+  assert.throws(() => commitPdf(at('built.pdf'), at('a-file/doc.pdf')), {
+    message: new RegExp(`^could not write ${at('a-file/doc.pdf')}: EEXIST: `),
+  });
+  // A config that cannot be read is reported the same way.
+  const missing = spawnSync(process.execPath, [merv, '--config', 'nope.json', 'small.md'], { cwd: tmp, encoding: 'utf8' });
+  assert.equal(missing.status, 1);
+  assert.equal(missing.stderr, `merv: ${at('nope.json')}: config file not found\n`);
 
   // vivliostyle made missing parent directories when it wrote the target
   // itself, so commitPdf has to keep doing so.
@@ -94,11 +142,25 @@ try {
   // writing, so one holding the project, the input or the cwd is refused; so is
   // one that would overwrite merv's own PDF before the build has succeeded.
   const project = at('project');
-  const guard = { pdf: path.join(project, 'doc.pdf'), protect: [project, path.join(project, 'doc.md')] };
+  const guard = {
+    pdf: path.join(project, 'doc.pdf'),
+    protect: [
+      ["the input's directory", project],
+      ['the input', path.join(project, 'doc.md')],
+    ],
+  };
   for (const output of [project, tmp, path.dirname(tmp)]) {
     assert.throws(() => checkConfigOutputs([output], guard), /which it could delete/, `${output} should be refused`);
   }
   assert.throws(() => checkConfigOutputs([guard.pdf], guard), /merv's own output/);
+  // Named by what it would delete, and by where only when that is not the
+  // output itself.
+  assert.throws(() => checkConfigOutputs([project], guard), {
+    message: `config output ${project} holds the input's directory, which it could delete`,
+  });
+  assert.throws(() => checkConfigOutputs([tmp], guard), {
+    message: `config output ${tmp} holds the input's directory (${project}), which it could delete`,
+  });
   checkConfigOutputs([path.join(project, 'web'), at('other.pdf')], guard);
 
   console.log('output test passed');

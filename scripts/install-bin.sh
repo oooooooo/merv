@@ -25,18 +25,42 @@ case $bin in
   /*) ;;
   *) bin=${INIT_CWD:-$PWD}/$bin ;;
 esac
-bin=${bin%/}
+# Spelled out absolute, without "." or "..", but with a link to a directory
+# (~/bin -> dotfiles/bin) kept as written, so the package goes beside the bin
+# directory as the user sees it.
+bin=$(node -p 'require("path").resolve(process.argv[1])' "$bin")
 prefix=$(dirname "$bin")
+# From HEAD, which is what gets installed.
+name=$(git show HEAD:package.json | node -p 'JSON.parse(require("fs").readFileSync(0, "utf8")).name')
+pkg="$prefix/lib/node_modules/$name"
+link="$pkg/merv.js"
+
+# A merv that is not this package's, such as a script of the user's own, is
+# left alone. This package's is a link into it, read from where the link sits
+# as npm's bin-links reads it, however the link is spelled: absolute as below,
+# or relative as npm and earlier versions of this script made it; and in any
+# case, as a case-insensitive file system reads it.
+if [ -e "$bin/merv" ] || [ -L "$bin/merv" ]; then
+  if ! node -e '
+    const fs = require("fs"), path = require("path");
+    const [at, pkg] = process.argv.slice(1);
+    let to;
+    try { to = path.resolve(path.dirname(at), fs.readlinkSync(at)); } catch { process.exit(1); }
+    process.exit(to.toLowerCase().startsWith(pkg.toLowerCase() + path.sep) ? 0 : 1);
+  ' "$bin/merv" "$pkg"; then
+    echo "install-bin: $bin/merv exists and is not this package's merv: remove it, or install into another directory" >&2
+    exit 1
+  fi
+fi
+
 work=$(mktemp -d)
 stage=
 trap 'rm -rf "$work" ${stage:+"$stage"}' EXIT
 
 git clone -q . "$work/src"
 (cd "$work/src" && npx -y npm@11 pack -q --pack-destination "$work" >/dev/null)
-name=$(node -p "require('$work/src/package.json').name")
 
 # Staged beside the install, so the swap below is a rename on one file system.
-pkg="$prefix/lib/node_modules/$name"
 stage="$pkg.new.$$"
 mkdir -p "$stage"
 tar -xzf "$work"/*.tgz -C "$stage" --strip-components=1
@@ -45,7 +69,9 @@ tar -xzf "$work"/*.tgz -C "$stage" --strip-components=1
 rm -rf "$pkg"
 mv "$stage" "$pkg"
 stage=
-chmod +x "$pkg/merv.js"
+chmod +x "$link"
 mkdir -p "$bin"
-ln -sfn "../lib/node_modules/$name/merv.js" "$bin/merv"
-echo "installed $(node -p "require('$pkg/package.json').version") at $bin/merv"
+# Absolute: a relative link is read from where the link really is, which for
+# a bin directory reached through a link is not beside the package.
+ln -sfn "$link" "$bin/merv"
+echo "installed $(node -p 'require(process.argv[1]).version' "$pkg/package.json") at $bin/merv"

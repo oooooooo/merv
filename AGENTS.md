@@ -70,9 +70,18 @@ undoing any of them.
   `file://` references need no handling: Chrome refuses them.
 - **A config's `-T` replaces merv's, by dropping merv's.** `--theme` is
   variadic, so a second `-T` adds a theme instead of replacing the first.
-- **A `-T` value is a local path only when written as one** (`./`, `../`,
-  absolute, `.css`). Probing every value let a cwd directory named
-  `@vivliostyle/theme-techbook` replace the default theme.
+- **A `-T` value is a local path only when vivliostyle would read it as one**:
+  `localTheme` takes vivliostyle's steps, a `.css` file and then the
+  `npm-package-arg` vivliostyle loads, which reads the value alone. Probing
+  the file system let a cwd directory named `@vivliostyle/theme-techbook`
+  replace the default theme; accepting only `./`, `../` and absolute paths
+  broke `-T themes/mine`.
+- **merv's own mmdc run writes into `<workdir>/_diagrams-<random>`**, and only
+  references into it are taken for mmdc's. Next to the intermediate Markdown,
+  a diagram named `chapter-1.svg` hid the document's own `chapter-1.svg`, and
+  a fixed name would let a document's own folder by that name do the same.
+  A config's `-e pdf` is overridden with `-e svg` for that run only, since an
+  `<img>` cannot show a PDF.
 - **`commitPdf`'s staging file has a random name and is created with `wx`.** A
   pid-based name let a link planted in a shared output directory be followed.
 - **A document cannot choose its theme, and `test/paths.test.mjs` pins that.**
@@ -116,6 +125,9 @@ undoing any of them.
   machine's `min-release-age`. A registry install does honour the shrinkwrap.
   The script must not be named `install`, a lifecycle script that would run
   whenever anyone installs the package, and recursively on `npm install` here.
+  The command is linked by absolute path, since a relative link is read from
+  where it really is and `~/bin` may be a link. An existing `merv` that is not
+  a link into this package is refused, read as npm's `bin-links` reads one.
 - **`bin` is `merv.js`, not `./merv.js`.** npm strips a `./` target while
   publishing, which would ship a package with no command.
 

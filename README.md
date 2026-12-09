@@ -57,8 +57,11 @@ Config, named merv.json or .merv.json (first one found wins, unless --config):
 ```
 
 - A failed build leaves the previous PDF untouched.
-- An image or other local file `merv` cannot find, or leaves out (see
+- A local file referenced as an image (`![]()`, `<img src>`) or by a link
+  reference definition that `merv` cannot find, or leaves out (see
   [Security](#security)), is reported on stderr; the build still succeeds.
+  Other local files, such as a stylesheet named in frontmatter `link:` or by
+  `<link href>`, are not loaded, and not reported.
 - `--keep-work-dir` keeps the intermediate Markdown, diagrams and copied
   images, for when a PDF comes out wrong.
 
@@ -81,14 +84,15 @@ A diagram taller than a page is shrunk to fit on one.
 
 ### Themes
 
-| `-T` value                   | Meaning                                |
-| ---------------------------- | -------------------------------------- |
-| `@vivliostyle/theme-slide`   | A package                              |
-| `my-theme`                   | A package, even if `./my-theme` exists |
-| `./my-theme`                 | A theme directory with `package.json`  |
-| `./style.css`, `style.css`   | A stylesheet                           |
+| `-T` value                       | Meaning                                |
+| -------------------------------- | -------------------------------------- |
+| `@vivliostyle/theme-slide`       | A package                              |
+| `my-theme`                       | A package, even if `./my-theme` exists |
+| `./my-theme`, `themes/my-theme`  | A theme directory with `package.json`  |
+| `./style.css`, `style.css`       | A stylesheet                           |
 
-Local paths are resolved against the current directory. A stylesheet is copied
+A value is a package or a directory as `vivliostyle` reads it. Local paths are
+resolved against the current directory. A stylesheet is copied
 on its own, so files it pulls in by relative path — `@import`, fonts, images —
 are lost; use a theme directory for those.
 
@@ -148,26 +152,30 @@ A `-o` or `-a` for `mermaid` is honoured as `mmdc` alone would honour it — the
 Markdown and its diagrams for `-o x.md`, the diagrams alone for `-a` or
 `-o x.png` — by a second run of `mmdc`; the PDF is built from `merv`'s own.
 Refused: a `-i` for `mermaid`, an export that would overwrite the input or the
-PDF, and a `--` alongside `-o` or `-a`.
+PDF, under its own name or another, and a `--` alongside `-o` or `-a`. With
+`-e pdf`, the PDF's own diagrams are still SVG, as an image in a page cannot
+be a PDF.
 
 A `-o` for `vivliostyle` writes an extra output in addition to `merv`'s PDF,
 and is not kept safe if the build fails. `merv` refuses one that is its own
-PDF, or that holds the current directory, the input's directory or the input:
-an output without an extension is a webpub directory, which `vivliostyle`
-empties first. The check compares paths as written, so it does not see
-through a symlink.
+PDF, or that holds the current directory, the input's directory, the input or
+the `mermaid` export: an output without an extension is a webpub directory,
+which `vivliostyle` empties first. The check compares paths as written, so it
+does not see through a symlink.
 
 ## Security
 
-`merv` gives a document the same reach as `vivliostyle` and `mermaid-cli` do,
-and no more.
+`merv` gives a document no more reach than `vivliostyle` and `mermaid-cli`
+do, and a little less: a local file is checked on its real path, so a
+symlink in the input's directory that leads out of it is left out, where
+`vivliostyle` would follow it.
 **Only convert documents you trust.**
 
 | What                          | Behavior                                   |
 | ----------------------------- | ------------------------------------------ |
 | Scripts in the document       | Run, as in `vivliostyle`; math needs them  |
 | Remote images and stylesheets | Fetched                                    |
-| Local files                   | Only from the input's directory            |
+| Local files                   | Only from the input's directory, real path |
 | `vfm.theme` in frontmatter    | Ignored                                    |
 | A `merv.json`                 | Can run code; treat one as executable      |
 
