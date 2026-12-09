@@ -6,11 +6,25 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { prepareMarkdown } from '../merv.js';
-import { imageSizes, pageCount, png } from './pdf.mjs';
+import { imageBounds, imageSizes, pageCount, png } from './pdf.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const merv = path.join(__dirname, '..', 'merv.js');
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'merv-diagram-'));
+// The default theme leaves margins well over 36pt, which a fitted diagram stays
+// inside and one drawn at full size runs through. A PDF without the diagram has
+// nothing to measure, and fails.
+const assertInsideMargins = async (pdf, what) => {
+  const pages = (await imageBounds(pdf)).filter(({ images }) => images);
+  assert.ok(pages.length > 0, `${what} should be drawn: ${pdf} has no images`);
+  const margin = 36;
+  for (const { page, images } of pages) {
+    assert.ok(
+      images.top >= page.top + margin && images.bottom <= page.bottom - margin,
+      `${what} should be drawn inside the page's margins: images ${JSON.stringify(images)} on page ${JSON.stringify(page)}`
+    );
+  }
+};
 
 try {
   // The sizing rule is aimed at the images mermaid-cli writes, and only a
@@ -49,8 +63,10 @@ try {
     assert.match(fs.readFileSync(titled, 'utf8'), /max-height/, `a diagram with alt ${alt} should carry the sizing rule`);
   }
 
-  // A diagram taller than a page used to run on over two, because an image
-  // cannot be split; fitted to the page area, it takes one.
+  // A diagram taller than a page was drawn at full size, from the top margin
+  // past the foot of the page, as an image cannot be split; fitted to the page
+  // area, it stays inside the margins. Still one page either way, so the page
+  // count alone does not show it.
   const tall = path.join(tmp, 'tall.md');
   const edges = Array.from({ length: 40 }, (_, i) => `  n${i} --> n${i + 1}`).join('\n');
   fs.writeFileSync(tall, `\`\`\`mermaid\nflowchart TD\n${edges}\n\`\`\`\n`);
@@ -82,18 +98,21 @@ try {
   const out = fs.readFileSync(log, 'utf8');
   assert.equal(result.status, 0, `build failed: ${out}`);
   assert.equal(pageCount(pdf), 1, 'a tall diagram should be shrunk onto one page');
+  await assertInsideMargins(pdf, 'a tall diagram');
   // The same diagram described with brackets and a backslash, which mmdc
   // escapes in the alt text, used to be left unsized: drawn at full size and
   // cut off at the page, though still on one page.
   const described = path.join(tmp, 'described.md');
+  const describedPdf = path.join(tmp, 'described.pdf');
   fs.writeFileSync(described, `\`\`\`mermaid\nflowchart TD\n  accDescr: a ]b [draft \\ note\n${edges}\n\`\`\`\n`);
   const describedRun = spawnSync(process.execPath, [merv, '--no-config', described], { encoding: 'utf8' });
   assert.equal(describedRun.status, 0, `the build should exit 0: ${describedRun.stderr}`);
   assert.deepEqual(
-    imageSizes(path.join(tmp, 'described.pdf')),
+    imageSizes(describedPdf),
     imageSizes(pdf),
     'a described diagram should be drawn at the size of the same diagram undescribed'
   );
+  await assertInsideMargins(describedPdf, 'a described diagram');
   assert.match(fs.readFileSync(exported, 'utf8'), /\]\(\.\/export-1\.svg\)/, 'the export should link its diagram');
   assert.ok(fs.existsSync(path.join(tmp, 'keep', 'export-1.svg')), 'the diagram should be exported beside it');
   // What the user is told to do about it: after vivliostyle's own output, so

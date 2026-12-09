@@ -23,7 +23,9 @@ arguments and unrendered images both still exit 0.
 There are no poppler tools in this environment. Read PDFs through
 `test/pdf.mjs` (`readPdf`, `pageCount`, `pageWidth`, `imageSizes`). Note that
 object dictionaries sit in the file uncompressed while the page tree is inside
-a compressed object stream, which is why `readPdf` returns both.
+a compressed object stream, which is why `readPdf` returns both. Where raster
+images are drawn on a page, which a page count does not show, `imageBounds`
+reads through the mupdf that `@vivliostyle/cli` depends on.
 
 ## Invariants that look like cruft but are not
 
