@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
+import { pathToFileURL } from 'node:url';
 import zlib from 'node:zlib';
 
 // Everything a PDF says about itself, readable: object dictionaries sit in the
@@ -67,4 +69,36 @@ export function png(width, height) {
     chunk('IDAT', zlib.deflateSync(raw)),
     chunk('IEND', Buffer.alloc(0)),
   ]);
+}
+
+// Where each page draws its raster images: for each page, its own box and the
+// box around every image on it, or null on a page with none, each as
+// { left, top, right, bottom } in points from the top left. The drawing
+// commands sit in compressed content streams under nested transforms, so they
+// are run through the mupdf vivliostyle itself depends on rather than read by
+// hand.
+export async function imageBounds(pdf) {
+  const require = createRequire(import.meta.resolve('@vivliostyle/cli/package.json'));
+  // As a URL: a path is read as one, and a "#" in it as the start of a fragment.
+  const mupdf = await import(pathToFileURL(require.resolve('mupdf')).href);
+  const edges = ([left, top, right, bottom]) => ({ left, top, right, bottom });
+  const doc = mupdf.Document.openDocument(fs.readFileSync(pdf), 'application/pdf');
+  return Array.from({ length: doc.countPages() }, (_, n) => {
+    const page = doc.loadPage(n);
+    let images = null;
+    // An image fills the unit square under the transform it is drawn with.
+    const add = (_image, ctm) => {
+      const [left, top, right, bottom] = mupdf.Rect.transform([0, 0, 1, 1], ctm);
+      images = images
+        ? {
+            left: Math.min(images.left, left),
+            top: Math.min(images.top, top),
+            right: Math.max(images.right, right),
+            bottom: Math.max(images.bottom, bottom),
+          }
+        : { left, top, right, bottom };
+    };
+    page.run(new mupdf.Device({ fillImage: add, fillImageMask: add }), mupdf.Matrix.identity);
+    return { page: edges(page.getBounds()), images };
+  });
 }
